@@ -26,15 +26,15 @@ class FavoriteRepository {
 
     func favorite(_ movie: MoviesDetailsDataModel) {
         if hasMovie(movie) {
-            remove(movie)
-            Task {
-                await FirebaseSyncService.shared.deleteFavorite(movie)
-            }
+            let deletedAt = remove(movie)
+            FirebaseSyncService.shared.deleteFavorite(movie, deletedAt: deletedAt)
         } else {
+            // Favoriting happens *now*: the date is what last-writer-wins sync
+            // compares against an earlier un-favorite on another device.
+            var movie = movie
+            movie.addedAt = Date()
             save(movie)
-            Task {
-                await FirebaseSyncService.shared.uploadFavorite(movie)
-            }
+            FirebaseSyncService.shared.uploadFavorite(movie)
         }
     }
 
@@ -92,6 +92,7 @@ class FavoriteRepository {
 
         let favorite = FavoriteMovie.from(movie)
         context.insert(favorite)
+        SyncTombstones.clear(.favorites, link: link, in: context)
         try? context.save()
     }
 
@@ -99,12 +100,15 @@ class FavoriteRepository {
         guard let context = modelContext else { return }
         let favorite = FavoriteMovie.from(movie)
         context.insert(favorite)
+        SyncTombstones.clear(.favorites, link: movie.linkToDetails, in: context)
         try? context.save()
     }
 
-    private func remove(_ movie: MoviesDetailsDataModel) {
-        guard let context = modelContext else { return }
+    /// Deletes locally and leaves a tombstone so the removal propagates through
+    /// sync instead of being undone by another device's copy. Returns the deletion time.
+    private func remove(_ movie: MoviesDetailsDataModel) -> Date {
         let link = movie.linkToDetails
+        guard let context = modelContext else { return Date() }
         let descriptor = FetchDescriptor<FavoriteMovie>(
             predicate: #Predicate { $0.linkToDetails == link }
         )
@@ -112,7 +116,9 @@ class FavoriteRepository {
             for fav in favorites {
                 context.delete(fav)
             }
-            try? context.save()
         }
+        let deletedAt = SyncTombstones.record(.favorites, link: link, in: context)
+        try? context.save()
+        return deletedAt
     }
 }

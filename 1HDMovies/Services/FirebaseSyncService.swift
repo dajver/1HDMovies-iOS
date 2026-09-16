@@ -7,6 +7,22 @@ import os
 
 private let log = Logger(subsystem: "com.dajver.one.hd", category: "Sync")
 
+extension Notification.Name {
+    /// Posted on the main thread after `syncAll()` finishes (successfully or not),
+    /// so screens showing synced state can re-read it.
+    static let syncDidComplete = Notification.Name("FirebaseSyncService.syncDidComplete")
+}
+
+/// Cross-device sync for favorites, watched marks, watched episodes and playback
+/// progress (plus episode snapshots / notifications, which are never deleted).
+///
+/// Deletions are the hard part. Every record is keyed by a site URL and carries a
+/// date; a cloud doc is either **active** or a **tombstone** (`deleted: true`), and
+/// both sides reconcile **last-writer-wins by that date**. Deleting never removes
+/// a cloud doc — it soft-deletes it — and a local delete leaves a `SyncTombstone`
+/// until the cloud has it. Without this, a plain "upload what's missing / download
+/// what's missing" union would resurrect anything removed on one device from the
+/// copy still held by another.
 @Observable
 @MainActor
 final class FirebaseSyncService {
@@ -17,6 +33,9 @@ final class FirebaseSyncService {
         get { UserDefaults.standard.object(forKey: "lastSyncDate") as? Date }
         set { UserDefaults.standard.set(newValue, forKey: "lastSyncDate") }
     }
+
+    /// Re-sync when the app returns to the foreground if the last one is older than this.
+    private let foregroundSyncInterval: TimeInterval = 2 * 60
 
     private let db = Firestore.firestore()
     private init() {}
@@ -38,9 +57,14 @@ final class FirebaseSyncService {
         defer {
             isSyncing = false
             lastSyncDate = Date()
+            NotificationCenter.default.post(name: .syncDidComplete, object: nil)
         }
 
         log.info("Starting full sync for user: \(uid)")
+
+        // Let in-flight single-record writes land first so the reconcilers see
+        // the cloud state they produced.
+        await drainPendingWrites()
 
         // Domain-move hygiene, always before reconciling: re-key local + cloud
         // records to the live host so old-host docs match instead of being
@@ -52,16 +76,10 @@ final class FirebaseSyncService {
         await migrateStoredLinks(uid: uid)
 
         do {
-            try await uploadNewFavorites(uid: uid)
-            try await downloadFavorites(uid: uid)
-            try await syncDeletedFavorites(uid: uid)
-            try await uploadWatched(uid: uid)
-            try await downloadWatched(uid: uid)
-            try await syncDeletedWatched(uid: uid)
-            try await uploadWatchedEpisodes(uid: uid)
-            try await downloadWatchedEpisodes(uid: uid)
-            try await uploadPlaybackProgresses(uid: uid)
-            try await downloadPlaybackProgress(uid: uid)
+            try await reconcileFavorites(uid: uid)
+            try await reconcileWatched(uid: uid)
+            try await reconcileWatchedEpisodes(uid: uid)
+            try await reconcilePlaybackProgress(uid: uid)
             try await uploadEpisodeSnapshots(uid: uid)
             try await downloadEpisodeSnapshots(uid: uid)
             try await uploadShowNotifications(uid: uid)
@@ -70,6 +88,220 @@ final class FirebaseSyncService {
         } catch {
             log.error("Sync failed: \(error.localizedDescription)")
         }
+    }
+
+    /// Foreground re-sync: picks up what another device did while this one was in
+    /// the background (a removal, a new resume point) without a cold launch.
+    func syncIfStale() async {
+        guard uid != nil else { return }
+        if let last = lastSyncDate, Date().timeIntervalSince(last) < foregroundSyncInterval { return }
+        await syncAll()
+        if let context = FavoriteRepository.shared.modelContext {
+            LinkMigration.run(modelContext: context)
+        }
+    }
+
+    // MARK: - Serialized single-record writes
+
+    /// Cloud writes for one record are chained so they land in the order they
+    /// were issued. Every write is a query-then-write, so two unordered ones (a
+    /// throttled progress upload racing the "finished" clear) could otherwise
+    /// re-create a doc the later one had just soft-deleted.
+    private var pendingWrites: [String: (generation: Int, task: Task<Void, Never>)] = [:]
+    private var writeGeneration = 0
+
+    private func enqueue(_ collection: SyncCollection, _ key: String,
+                         _ op: @escaping @MainActor () async -> Void) {
+        let queueKey = "\(collection.rawValue)|\(key)"
+        writeGeneration += 1
+        let generation = writeGeneration
+        let previous = pendingWrites[queueKey]?.task
+        let task = Task { @MainActor in
+            await previous?.value
+            await op()
+            if self.pendingWrites[queueKey]?.generation == generation {
+                self.pendingWrites[queueKey] = nil
+            }
+        }
+        pendingWrites[queueKey] = (generation, task)
+    }
+
+    private func drainPendingWrites() async {
+        for (_, entry) in pendingWrites { await entry.task.value }
+    }
+
+    // MARK: - Cloud doc helpers
+
+    private struct CloudEntry {
+        let ref: DocumentReference
+        let data: [String: Any]
+        let date: Date
+        let deleted: Bool
+    }
+
+    private struct LocalEntry<Model: PersistentModel> {
+        let model: Model
+        let date: Date
+    }
+
+    private func collectionRef(_ collection: SyncCollection, uid: String) -> CollectionReference {
+        db.collection("users").document(uid).collection(collection.rawValue)
+    }
+
+    private func cloudDate(_ data: [String: Any], _ collection: SyncCollection) -> Date {
+        if let ts = data["updatedAt"] as? Timestamp { return ts.dateValue() }
+        if let ts = data[collection.legacyDateField] as? Timestamp { return ts.dateValue() }
+        return .distantPast
+    }
+
+    private func activeData(_ data: [String: Any], date: Date) -> [String: Any] {
+        var data = data
+        data["deleted"] = false
+        data["updatedAt"] = Timestamp(date: date)
+        return data
+    }
+
+    private func tombstoneData(_ collection: SyncCollection, key: String, deletedAt: Date) -> [String: Any] {
+        [collection.keyField: key, "deleted": true, "updatedAt": Timestamp(date: deletedAt)]
+    }
+
+    private func newest(_ docs: [QueryDocumentSnapshot], _ collection: SyncCollection) -> QueryDocumentSnapshot? {
+        docs.max { cloudDate($0.data(), collection) < cloudDate($1.data(), collection) }
+    }
+
+    /// One entry per key. Older builds could leave several docs for one key
+    /// (they `addDocument`ed freely); the newest wins and the rest are removed.
+    private func loadCloud(_ collection: SyncCollection, uid: String) async throws -> [String: CloudEntry] {
+        let snapshot = try await collectionRef(collection, uid: uid).getDocuments()
+        var result: [String: CloudEntry] = [:]
+        for doc in snapshot.documents {
+            let data = doc.data()
+            guard let key = data[collection.keyField] as? String else { continue }
+            let entry = CloudEntry(ref: doc.reference, data: data,
+                                   date: cloudDate(data, collection),
+                                   deleted: data["deleted"] as? Bool ?? false)
+            if let existing = result[key] {
+                if entry.date > existing.date {
+                    try await existing.ref.delete()
+                    result[key] = entry
+                } else {
+                    try await entry.ref.delete()
+                }
+            } else {
+                result[key] = entry
+            }
+        }
+        return result
+    }
+
+    /// Upserts one active record, last-writer-wins against whatever the cloud holds
+    /// (an older active copy or an older tombstone).
+    private func upsert(_ collection: SyncCollection, key: String, date: Date, data: [String: Any]) {
+        guard let uid else { return }
+        enqueue(collection, key) {
+            do {
+                let ref = self.collectionRef(collection, uid: uid)
+                let docs = try await ref.whereField(collection.keyField, isEqualTo: key).getDocuments().documents
+                let payload = self.activeData(data, date: date)
+                if let doc = self.newest(docs, collection) {
+                    if date >= self.cloudDate(doc.data(), collection) {
+                        try await doc.reference.setData(payload)
+                    }
+                } else {
+                    try await ref.addDocument(data: payload)
+                }
+                log.info("Uploaded \(collection.rawValue): \(key)")
+            } catch {
+                log.error("Failed to upload \(collection.rawValue): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Soft-deletes one record (writes a tombstone if the cloud never had it), so
+    /// other devices learn about the removal instead of re-uploading their copy.
+    private func softDelete(_ collection: SyncCollection, key: String, deletedAt: Date) {
+        guard let uid else { return }
+        enqueue(collection, key) {
+            do {
+                let ref = self.collectionRef(collection, uid: uid)
+                let docs = try await ref.whereField(collection.keyField, isEqualTo: key).getDocuments().documents
+                if let doc = self.newest(docs, collection) {
+                    if deletedAt >= self.cloudDate(doc.data(), collection) {
+                        try await doc.reference.updateData(["deleted": true, "updatedAt": Timestamp(date: deletedAt)])
+                    }
+                } else {
+                    try await ref.addDocument(data: self.tombstoneData(collection, key: key, deletedAt: deletedAt))
+                }
+                log.info("Deleted \(collection.rawValue): \(key)")
+            } catch {
+                log.error("Failed to delete \(collection.rawValue): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Reconciles one collection, last-writer-wins by date on every key:
+    /// - local record vs cloud tombstone: the newer side wins (delete locally, or re-activate the cloud doc);
+    /// - local tombstone vs cloud record: likewise (soft-delete the cloud doc, or re-insert locally);
+    /// - present on one side only: copy it over (tombstones included);
+    /// - active on both: `merge` (progress does content LWW; the rest have nothing to merge).
+    /// Local tombstones are dropped once the cloud reflects them.
+    private func reconcile<Model: PersistentModel>(
+        _ collection: SyncCollection, uid: String, context: ModelContext,
+        locals: [String: LocalEntry<Model>],
+        encode: (Model) -> [String: Any],
+        insert: (CloudEntry) -> Void,
+        merge: (Model, CloudEntry) async throws -> Void = { _, _ in }
+    ) async throws {
+        let ref = collectionRef(collection, uid: uid)
+        let cloud = try await loadCloud(collection, uid: uid)
+        let tombstones = SyncTombstones.all(collection, in: context)
+        var uploaded = 0, downloaded = 0, removedLocal = 0, removedCloud = 0
+
+        for (key, local) in locals {
+            if let entry = cloud[key] {
+                if !entry.deleted {
+                    try await merge(local.model, entry)
+                } else if entry.date > local.date {
+                    context.delete(local.model)
+                    removedLocal += 1
+                } else {
+                    try await entry.ref.setData(activeData(encode(local.model), date: local.date))
+                    uploaded += 1
+                }
+            } else {
+                try await ref.addDocument(data: activeData(encode(local.model), date: local.date))
+                uploaded += 1
+            }
+        }
+
+        for (key, tombstone) in tombstones {
+            if locals[key] == nil {
+                if let entry = cloud[key] {
+                    if entry.deleted {
+                        // Cloud already knows.
+                    } else if tombstone.deletedAt > entry.date {
+                        try await entry.ref.updateData(["deleted": true, "updatedAt": Timestamp(date: tombstone.deletedAt)])
+                        removedCloud += 1
+                    } else {
+                        insert(entry)
+                        downloaded += 1
+                    }
+                } else {
+                    try await ref.addDocument(data: tombstoneData(collection, key: key, deletedAt: tombstone.deletedAt))
+                }
+            }
+            // Either the cloud carries the deletion now, or the record was re-added
+            // locally since (and the record's own date settles it). Drop the tombstone.
+            context.delete(tombstone)
+        }
+
+        for (key, entry) in cloud where !entry.deleted && locals[key] == nil && tombstones[key] == nil {
+            insert(entry)
+            downloaded += 1
+        }
+
+        try? context.save()
+        log.info("\(collection.rawValue): uploaded \(uploaded), downloaded \(downloaded), removed \(removedLocal) local / \(removedCloud) cloud")
     }
 
     // MARK: - Domain-move link migration
@@ -175,408 +407,150 @@ final class FirebaseSyncService {
         }
     }
 
-    // MARK: - Single Favorite Upload
+    // MARK: - Favorites
 
-    func uploadFavorite(_ movie: MoviesDetailsDataModel) async {
-        guard let uid else { return }
-        do {
-            try await uploadSingleFavorite(movie, uid: uid)
-            log.info("Uploaded favorite: \(movie.name)")
-        } catch {
-            log.error("Failed to upload favorite: \(error.localizedDescription)")
-        }
+    /// Pushes a freshly favorited item (its `addedAt` is the LWW date).
+    func uploadFavorite(_ movie: MoviesDetailsDataModel) {
+        upsert(.favorites, key: movie.linkToDetails, date: movie.addedAt ?? Date(), data: favoriteToFirestore(movie))
     }
 
-    // MARK: - Delete
-
-    func deleteFavorite(_ movie: MoviesDetailsDataModel) async {
-        guard let uid else { return }
-        do {
-            let snapshot = try await db.collection("users").document(uid)
-                .collection("favorites")
-                .whereField("linkToDetails", isEqualTo: movie.linkToDetails)
-                .getDocuments()
-            for doc in snapshot.documents {
-                try await doc.reference.delete()
-            }
-            log.info("Deleted favorite from cloud: \(movie.name)")
-        } catch {
-            log.error("Failed to delete favorite: \(error.localizedDescription)")
-        }
+    func deleteFavorite(_ movie: MoviesDetailsDataModel, deletedAt: Date = Date()) {
+        softDelete(.favorites, key: movie.linkToDetails, deletedAt: deletedAt)
     }
 
-    // MARK: - Upload
-
-    private func uploadNewFavorites(uid: String) async throws {
-        let localFavorites = FavoriteRepository.shared.fetchAllFavoriteModels()
-        let snapshot = try await db.collection("users").document(uid)
-            .collection("favorites").getDocuments()
-
-        let cloudLinks = Set(snapshot.documents.compactMap { $0.data()["linkToDetails"] as? String })
-
-        var uploaded = 0
-        for favorite in localFavorites {
-            if !cloudLinks.contains(favorite.linkToDetails) {
-                let movie = favorite.toDetailsModel()
-                try await uploadSingleFavorite(movie, uid: uid)
-                if favorite.firebaseId == nil {
-                    // Find the doc we just created and store its ID
-                    let docs = try await db.collection("users").document(uid)
-                        .collection("favorites")
-                        .whereField("linkToDetails", isEqualTo: favorite.linkToDetails)
-                        .getDocuments()
-                    favorite.firebaseId = docs.documents.first?.documentID
-                }
-                uploaded += 1
-            } else {
-                // Link existing cloud doc to local model
-                if favorite.firebaseId == nil {
-                    let match = snapshot.documents.first {
-                        ($0.data()["linkToDetails"] as? String) == favorite.linkToDetails
-                    }
-                    favorite.firebaseId = match?.documentID
-                }
-            }
-        }
-        try? FavoriteRepository.shared.modelContext?.save()
-        log.info("Uploaded \(uploaded) new favorites to cloud")
+    private func reconcileFavorites(uid: String) async throws {
+        guard let context = FavoriteRepository.shared.modelContext else { return }
+        let models = FavoriteRepository.shared.fetchAllFavoriteModels()
+        let locals = Dictionary(models.map { ($0.linkToDetails, LocalEntry(model: $0, date: $0.addedAt)) },
+                                uniquingKeysWith: { a, _ in a })
+        try await reconcile(.favorites, uid: uid, context: context, locals: locals,
+            encode: { favoriteToFirestore($0.toDetailsModel()) },
+            insert: { entry in
+                let movie = firestoreToFavorite(entry.data)
+                FavoriteRepository.shared.addWithoutSync(movie)
+                let link = movie.linkToDetails
+                var descriptor = FetchDescriptor<FavoriteMovie>(predicate: #Predicate { $0.linkToDetails == link })
+                descriptor.fetchLimit = 1
+                (try? context.fetch(descriptor).first)?.firebaseId = entry.ref.documentID
+            },
+            merge: { local, entry in
+                if local.firebaseId == nil { local.firebaseId = entry.ref.documentID }
+            })
     }
 
-    private func uploadSingleFavorite(_ movie: MoviesDetailsDataModel, uid: String) async throws {
-        let data = favoriteToFirestore(movie)
-        try await db.collection("users").document(uid)
-            .collection("favorites").addDocument(data: data)
+    // MARK: - Watched (show-level)
+
+    func uploadWatchedStatus(linkToDetails: String, watchedAt: Date = Date()) {
+        upsert(.watched, key: linkToDetails, date: watchedAt,
+               data: ["linkToDetails": linkToDetails, "watchedAt": Timestamp(date: watchedAt)])
     }
 
-    // MARK: - Download
-
-    private func downloadFavorites(uid: String) async throws {
-        let snapshot = try await db.collection("users").document(uid)
-            .collection("favorites").getDocuments()
-
-        let localFavorites = FavoriteRepository.shared.fetchAllFavoriteModels()
-        let localLinks = Set(localFavorites.map { $0.linkToDetails })
-
-        var downloaded = 0
-        for doc in snapshot.documents {
-            let data = doc.data()
-            guard let linkToDetails = data["linkToDetails"] as? String else { continue }
-
-            if localLinks.contains(linkToDetails) {
-                // Link firebaseId if missing
-                if let local = localFavorites.first(where: { $0.linkToDetails == linkToDetails }),
-                   local.firebaseId == nil {
-                    local.firebaseId = doc.documentID
-                }
-                continue
-            }
-
-            let movie = firestoreToFavorite(data)
-            FavoriteRepository.shared.addWithoutSync(movie)
-
-            // Set firebaseId on the newly inserted model
-            let link = movie.linkToDetails
-            var descriptor = FetchDescriptor<FavoriteMovie>(
-                predicate: #Predicate { $0.linkToDetails == link }
-            )
-            descriptor.fetchLimit = 1
-            if let inserted = try? FavoriteRepository.shared.modelContext?.fetch(descriptor).first {
-                inserted.firebaseId = doc.documentID
-            }
-
-            downloaded += 1
-        }
-        try? FavoriteRepository.shared.modelContext?.save()
-        log.info("Downloaded \(downloaded) favorites from cloud")
+    func deleteWatchedStatus(linkToDetails: String, deletedAt: Date = Date()) {
+        softDelete(.watched, key: linkToDetails, deletedAt: deletedAt)
     }
 
-    // MARK: - Delete Sync
-
-    private func syncDeletedFavorites(uid: String) async throws {
-        let snapshot = try await db.collection("users").document(uid)
-            .collection("favorites").getDocuments()
-
-        let localFavorites = FavoriteRepository.shared.fetchAllFavoriteModels()
-        let localLinks = Set(localFavorites.map { $0.linkToDetails })
-
-        for doc in snapshot.documents {
-            let data = doc.data()
-            guard let linkToDetails = data["linkToDetails"] as? String else { continue }
-            if !localLinks.contains(linkToDetails) {
-                try await doc.reference.delete()
-                log.info("Deleted orphaned cloud favorite: \(linkToDetails)")
-            }
-        }
-    }
-
-    // MARK: - Watched Upload/Delete
-
-    func uploadWatchedStatus(linkToDetails: String) async {
-        guard let uid else { return }
-        do {
-            try await db.collection("users").document(uid)
-                .collection("watched").document(linkToDetails.hash.description)
-                .setData(["linkToDetails": linkToDetails, "watchedAt": Timestamp(date: Date())])
-            log.info("Uploaded watched: \(linkToDetails)")
-        } catch {
-            log.error("Failed to upload watched: \(error.localizedDescription)")
-        }
-    }
-
-    func deleteWatchedStatus(linkToDetails: String) async {
-        guard let uid else { return }
-        do {
-            let snapshot = try await db.collection("users").document(uid)
-                .collection("watched")
-                .whereField("linkToDetails", isEqualTo: linkToDetails)
-                .getDocuments()
-            for doc in snapshot.documents {
-                try await doc.reference.delete()
-            }
-            log.info("Deleted watched: \(linkToDetails)")
-        } catch {
-            log.error("Failed to delete watched: \(error.localizedDescription)")
-        }
-    }
-
-    // MARK: - Watched Sync
-
-    private func uploadWatched(uid: String) async throws {
+    private func reconcileWatched(uid: String) async throws {
         guard let context = WatchedRepository.shared.modelContext else { return }
-        let allWatched = (try? context.fetch(FetchDescriptor<WatchedMovie>())) ?? []
-        let snapshot = try await db.collection("users").document(uid)
-            .collection("watched").getDocuments()
-        let cloudLinks = Set(snapshot.documents.compactMap { $0.data()["linkToDetails"] as? String })
-
-        var uploaded = 0
-        for item in allWatched {
-            if !cloudLinks.contains(item.linkToDetails) {
-                try await db.collection("users").document(uid)
-                    .collection("watched").addDocument(data: [
-                        "linkToDetails": item.linkToDetails,
-                        "watchedAt": Timestamp(date: item.watchedAt)
-                    ])
-                uploaded += 1
-            }
-        }
-        log.info("Uploaded \(uploaded) watched items")
-    }
-
-    private func downloadWatched(uid: String) async throws {
-        guard let context = WatchedRepository.shared.modelContext else { return }
-        let snapshot = try await db.collection("users").document(uid)
-            .collection("watched").getDocuments()
-        let allLocal = (try? context.fetch(FetchDescriptor<WatchedMovie>())) ?? []
-        let localLinks = Set(allLocal.map { $0.linkToDetails })
-
-        var downloaded = 0
-        for doc in snapshot.documents {
-            let data = doc.data()
-            guard let link = data["linkToDetails"] as? String else { continue }
-            if !localLinks.contains(link) {
+        let models = (try? context.fetch(FetchDescriptor<WatchedMovie>())) ?? []
+        let locals = Dictionary(models.map { ($0.linkToDetails, LocalEntry(model: $0, date: $0.watchedAt)) },
+                                uniquingKeysWith: { a, _ in a })
+        try await reconcile(.watched, uid: uid, context: context, locals: locals,
+            encode: { ["linkToDetails": $0.linkToDetails, "watchedAt": Timestamp(date: $0.watchedAt)] },
+            insert: { entry in
+                guard let link = entry.data["linkToDetails"] as? String else { return }
                 let item = WatchedMovie(linkToDetails: link)
-                if let ts = data["watchedAt"] as? Timestamp {
-                    item.watchedAt = ts.dateValue()
-                }
+                item.watchedAt = entry.date
                 context.insert(item)
-                downloaded += 1
-            }
-        }
-        if downloaded > 0 { try? context.save() }
-        log.info("Downloaded \(downloaded) watched items")
+            })
     }
 
-    private func syncDeletedWatched(uid: String) async throws {
-        guard let context = WatchedRepository.shared.modelContext else { return }
-        let snapshot = try await db.collection("users").document(uid)
-            .collection("watched").getDocuments()
-        let allLocal = (try? context.fetch(FetchDescriptor<WatchedMovie>())) ?? []
-        let localLinks = Set(allLocal.map { $0.linkToDetails })
+    // MARK: - Watched Episodes
 
-        for doc in snapshot.documents {
-            guard let link = doc.data()["linkToDetails"] as? String else { continue }
-            if !localLinks.contains(link) {
-                try await doc.reference.delete()
-                log.info("Deleted orphaned cloud watched: \(link)")
-            }
-        }
+    func uploadWatchedEpisodeStatus(episodeLink: String, watchedAt: Date = Date()) {
+        upsert(.watchedEpisodes, key: episodeLink, date: watchedAt,
+               data: ["episodeLink": episodeLink, "watchedAt": Timestamp(date: watchedAt)])
     }
 
-    // MARK: - Watched Episodes Upload/Sync
-
-    func uploadWatchedEpisodeStatus(episodeLink: String) async {
-        guard let uid else { return }
-        do {
-            let snapshot = try await db.collection("users").document(uid)
-                .collection("watchedEpisodes")
-                .whereField("episodeLink", isEqualTo: episodeLink)
-                .getDocuments()
-            guard snapshot.documents.isEmpty else { return }
-            try await db.collection("users").document(uid)
-                .collection("watchedEpisodes").addDocument(data: [
-                    "episodeLink": episodeLink,
-                    "watchedAt": Timestamp(date: Date())
-                ])
-            log.info("Uploaded watched episode: \(episodeLink)")
-        } catch {
-            log.error("Failed to upload watched episode: \(error.localizedDescription)")
-        }
+    func deleteWatchedEpisodeStatus(episodeLink: String, deletedAt: Date = Date()) {
+        softDelete(.watchedEpisodes, key: episodeLink, deletedAt: deletedAt)
     }
 
-    func deleteWatchedEpisodeStatus(episodeLink: String) async {
-        guard let uid else { return }
-        do {
-            let snapshot = try await db.collection("users").document(uid)
-                .collection("watchedEpisodes")
-                .whereField("episodeLink", isEqualTo: episodeLink)
-                .getDocuments()
-            for doc in snapshot.documents {
-                try await doc.reference.delete()
-            }
-            log.info("Deleted watched episode: \(episodeLink)")
-        } catch {
-            log.error("Failed to delete watched episode: \(error.localizedDescription)")
-        }
-    }
-
-    private func uploadWatchedEpisodes(uid: String) async throws {
+    private func reconcileWatchedEpisodes(uid: String) async throws {
         guard let context = WatchedEpisodeRepository.shared.modelContext else { return }
-        let allWatched = (try? context.fetch(FetchDescriptor<WatchedEpisode>())) ?? []
-        let snapshot = try await db.collection("users").document(uid)
-            .collection("watchedEpisodes").getDocuments()
-        let cloudLinks = Set(snapshot.documents.compactMap { $0.data()["episodeLink"] as? String })
-
-        var uploaded = 0
-        for item in allWatched {
-            if !cloudLinks.contains(item.episodeLink) {
-                try await db.collection("users").document(uid)
-                    .collection("watchedEpisodes").addDocument(data: [
-                        "episodeLink": item.episodeLink,
-                        "watchedAt": Timestamp(date: item.watchedAt)
-                    ])
-                uploaded += 1
-            }
-        }
-        log.info("Uploaded \(uploaded) watched episodes")
-    }
-
-    private func downloadWatchedEpisodes(uid: String) async throws {
-        guard let context = WatchedEpisodeRepository.shared.modelContext else { return }
-        let snapshot = try await db.collection("users").document(uid)
-            .collection("watchedEpisodes").getDocuments()
-        let allLocal = (try? context.fetch(FetchDescriptor<WatchedEpisode>())) ?? []
-        let localLinks = Set(allLocal.map { $0.episodeLink })
-
-        var downloaded = 0
-        for doc in snapshot.documents {
-            let data = doc.data()
-            guard let link = data["episodeLink"] as? String else { continue }
-            if !localLinks.contains(link) {
+        let models = (try? context.fetch(FetchDescriptor<WatchedEpisode>())) ?? []
+        let locals = Dictionary(models.map { ($0.episodeLink, LocalEntry(model: $0, date: $0.watchedAt)) },
+                                uniquingKeysWith: { a, _ in a })
+        try await reconcile(.watchedEpisodes, uid: uid, context: context, locals: locals,
+            encode: { ["episodeLink": $0.episodeLink, "watchedAt": Timestamp(date: $0.watchedAt)] },
+            insert: { entry in
+                guard let link = entry.data["episodeLink"] as? String else { return }
                 let item = WatchedEpisode(episodeLink: link)
-                if let ts = data["watchedAt"] as? Timestamp {
-                    item.watchedAt = ts.dateValue()
-                }
+                item.watchedAt = entry.date
                 context.insert(item)
-                downloaded += 1
-            }
-        }
-        if downloaded > 0 { try? context.save() }
-        log.info("Downloaded \(downloaded) watched episodes")
+            })
     }
 
-    // MARK: - Playback Progress Sync
+    // MARK: - Playback Progress
 
     /// Upserts one resume point, last-writer-wins by `updatedAt` so the device that
     /// watched most recently determines the position other devices resume from.
     func uploadPlaybackProgress(contentLink: String, position: Double, duration: Double, updatedAt: Date,
-                                title: String = "", thumbnail: String = "", contentType: String = "") async {
-        guard let uid else { return }
-        do {
-            let snap = try await db.collection("users").document(uid)
-                .collection("playbackProgress")
-                .whereField("contentLink", isEqualTo: contentLink)
-                .getDocuments()
-            let data: [String: Any] = [
-                "contentLink": contentLink,
-                "position": position,
-                "duration": duration,
-                "updatedAt": Timestamp(date: updatedAt),
-                "title": title,
-                "thumbnail": thumbnail,
-                "contentType": contentType
-            ]
-            if let doc = snap.documents.first {
-                let cloudDate = (doc.data()["updatedAt"] as? Timestamp)?.dateValue() ?? .distantPast
-                if updatedAt >= cloudDate { try await doc.reference.setData(data) }
-            } else {
-                try await db.collection("users").document(uid)
-                    .collection("playbackProgress").addDocument(data: data)
-            }
-        } catch {
-            log.error("Failed to upload playback progress: \(error.localizedDescription)")
-        }
+                                title: String = "", thumbnail: String = "", contentType: String = "") {
+        upsert(.playbackProgress, key: contentLink, date: updatedAt, data: [
+            "contentLink": contentLink,
+            "position": position,
+            "duration": duration,
+            "title": title,
+            "thumbnail": thumbnail,
+            "contentType": contentType
+        ])
     }
 
-    func deletePlaybackProgress(contentLink: String) async {
-        guard let uid else { return }
-        do {
-            let snapshot = try await db.collection("users").document(uid)
-                .collection("playbackProgress")
-                .whereField("contentLink", isEqualTo: contentLink)
-                .getDocuments()
-            for doc in snapshot.documents { try await doc.reference.delete() }
-        } catch {
-            log.error("Failed to delete playback progress: \(error.localizedDescription)")
-        }
+    func deletePlaybackProgress(contentLink: String, deletedAt: Date = Date()) {
+        softDelete(.playbackProgress, key: contentLink, deletedAt: deletedAt)
     }
 
-    private func uploadPlaybackProgresses(uid: String) async throws {
+    private func progressData(_ item: PlaybackProgress) -> [String: Any] {
+        [
+            "contentLink": item.contentLink,
+            "position": item.position,
+            "duration": item.duration,
+            "title": item.title,
+            "thumbnail": item.thumbnail,
+            "contentType": item.contentType
+        ]
+    }
+
+    private func applyProgress(_ entry: CloudEntry, to item: PlaybackProgress) {
+        item.position = entry.data["position"] as? Double ?? 0
+        item.duration = entry.data["duration"] as? Double ?? 0
+        item.title = entry.data["title"] as? String ?? ""
+        item.thumbnail = entry.data["thumbnail"] as? String ?? ""
+        item.contentType = entry.data["contentType"] as? String ?? ""
+        item.updatedAt = entry.date
+    }
+
+    private func reconcilePlaybackProgress(uid: String) async throws {
         guard let context = PlaybackProgressRepository.shared.modelContext else { return }
-        let locals = (try? context.fetch(FetchDescriptor<PlaybackProgress>())) ?? []
-        for item in locals {
-            await uploadPlaybackProgress(contentLink: item.contentLink, position: item.position,
-                                         duration: item.duration, updatedAt: item.updatedAt,
-                                         title: item.title, thumbnail: item.thumbnail, contentType: item.contentType)
-        }
-    }
-
-    private func downloadPlaybackProgress(uid: String) async throws {
-        guard let context = PlaybackProgressRepository.shared.modelContext else { return }
-        let snapshot = try await db.collection("users").document(uid)
-            .collection("playbackProgress").getDocuments()
-        let locals = (try? context.fetch(FetchDescriptor<PlaybackProgress>())) ?? []
-        var localByLink: [String: PlaybackProgress] = [:]
-        for item in locals { localByLink[item.contentLink] = item }
-
-        var changed = false
-        for doc in snapshot.documents {
-            let data = doc.data()
-            guard let link = data["contentLink"] as? String else { continue }
-            let position = data["position"] as? Double ?? 0
-            let duration = data["duration"] as? Double ?? 0
-            let date = (data["updatedAt"] as? Timestamp)?.dateValue() ?? .distantPast
-            let title = data["title"] as? String ?? ""
-            let thumbnail = data["thumbnail"] as? String ?? ""
-            let contentType = data["contentType"] as? String ?? ""
-            if let local = localByLink[link] {
-                if date > local.updatedAt {
-                    local.position = position
-                    local.duration = duration
-                    local.updatedAt = date
-                    local.title = title
-                    local.thumbnail = thumbnail
-                    local.contentType = contentType
-                    changed = true
-                }
-            } else {
-                let item = PlaybackProgress(contentLink: link, position: position, duration: duration,
-                                            title: title, thumbnail: thumbnail, contentType: contentType)
-                item.updatedAt = date
+        let models = (try? context.fetch(FetchDescriptor<PlaybackProgress>())) ?? []
+        let locals = Dictionary(models.map { ($0.contentLink, LocalEntry(model: $0, date: $0.updatedAt)) },
+                                uniquingKeysWith: { a, _ in a })
+        try await reconcile(.playbackProgress, uid: uid, context: context, locals: locals,
+            encode: { progressData($0) },
+            insert: { entry in
+                guard let link = entry.data["contentLink"] as? String else { return }
+                let item = PlaybackProgress(contentLink: link, position: 0, duration: 0)
+                applyProgress(entry, to: item)
                 context.insert(item)
-                changed = true
-            }
-        }
-        if changed { try? context.save() }
+            },
+            merge: { local, entry in
+                // Both sides have a resume point: the most recent one wins.
+                if entry.date > local.updatedAt {
+                    applyProgress(entry, to: local)
+                } else if local.updatedAt > entry.date {
+                    try await entry.ref.setData(activeData(progressData(local), date: local.updatedAt))
+                }
+            })
     }
 
     // MARK: - Episode Snapshots Sync

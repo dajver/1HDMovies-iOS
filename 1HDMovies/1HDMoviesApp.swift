@@ -20,10 +20,12 @@ class AppDelegate: NSObject, UIApplicationDelegate {
 @main
 struct onehdApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var delegate
+    @Environment(\.scenePhase) private var scenePhase
 
     var sharedModelContainer: ModelContainer = {
         let schema = Schema([FavoriteMovie.self, WatchedMovie.self, WatchedEpisode.self,
-                             ShowEpisodeSnapshot.self, ShowNotification.self, PlaybackProgress.self])
+                             ShowEpisodeSnapshot.self, ShowNotification.self, PlaybackProgress.self,
+                             SyncTombstone.self])
         let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
         do {
             return try ModelContainer(for: schema, configurations: [config])
@@ -58,6 +60,13 @@ struct onehdApp: App {
                         LinkMigration.run(modelContext: sharedModelContainer.mainContext)
                     }
                     await NewEpisodeService.shared.checkForNewEpisodes()
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    guard phase == .active else { return }
+                    // Coming back from the background: pick up what another device
+                    // did meanwhile. Throttled inside syncIfStale, and a launch-time
+                    // firing is absorbed by syncAll's already-syncing guard.
+                    Task { await FirebaseSyncService.shared.syncIfStale() }
                 }
         }
         .modelContainer(sharedModelContainer)

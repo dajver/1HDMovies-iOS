@@ -32,11 +32,15 @@ class WatchedEpisodeRepository {
     func markWatched(episodeLink: String) {
         guard let context = modelContext else { return }
         guard !isWatched(episodeLink: episodeLink) else { return }
-        context.insert(WatchedEpisode(episodeLink: episodeLink))
+        let item = WatchedEpisode(episodeLink: episodeLink)
+        context.insert(item)
+        SyncTombstones.clear(.watchedEpisodes, link: episodeLink, in: context)
         try? context.save()
-        Task { await FirebaseSyncService.shared.uploadWatchedEpisodeStatus(episodeLink: episodeLink) }
+        FirebaseSyncService.shared.uploadWatchedEpisodeStatus(episodeLink: episodeLink, watchedAt: item.watchedAt)
     }
 
+    /// Un-marks locally, leaves a tombstone so the removal survives sync, and
+    /// soft-deletes the cloud copy.
     func removeWatched(episodeLink: String) {
         guard let context = modelContext else { return }
         let descriptor = FetchDescriptor<WatchedEpisode>(
@@ -44,8 +48,9 @@ class WatchedEpisodeRepository {
         )
         if let items = try? context.fetch(descriptor) {
             for item in items { context.delete(item) }
-            try? context.save()
         }
-        Task { await FirebaseSyncService.shared.deleteWatchedEpisodeStatus(episodeLink: episodeLink) }
+        let deletedAt = SyncTombstones.record(.watchedEpisodes, link: episodeLink, in: context)
+        try? context.save()
+        FirebaseSyncService.shared.deleteWatchedEpisodeStatus(episodeLink: episodeLink, deletedAt: deletedAt)
     }
 }

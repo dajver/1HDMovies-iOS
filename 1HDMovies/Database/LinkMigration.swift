@@ -26,7 +26,8 @@ enum LinkMigration {
         let progress = migrateKeyed(context, PlaybackProgress.self, \.contentLink)
         let notifications = migrateKeyed(context, ShowNotification.self, \.showLinkToDetails)
         let snapshots = migrateSnapshots(context)
-        let changed = favorites || watched || episodes || progress || notifications || snapshots
+        let tombstones = migrateTombstones(context)
+        let changed = favorites || watched || episodes || progress || notifications || snapshots || tombstones
         if changed { try? context.save() }
         return changed
     }
@@ -103,6 +104,27 @@ enum LinkMigration {
                     changed = true
                 }
             }
+        }
+        return changed
+    }
+
+    /// Tombstones are keyed by "<collection>|<link>", so both fields move together.
+    private static func migrateTombstones(_ context: ModelContext) -> Bool {
+        let all = (try? context.fetch(FetchDescriptor<SyncTombstone>())) ?? []
+        var ids = Set(all.map { $0.id })
+        var changed = false
+        for tombstone in all {
+            guard let live = moved(tombstone.link) else { continue }
+            let newId = SyncTombstone.makeId(collection: tombstone.collection, link: live)
+            ids.remove(tombstone.id)
+            if ids.contains(newId) {
+                context.delete(tombstone)
+            } else {
+                ids.insert(newId)
+                tombstone.link = live
+                tombstone.id = newId
+            }
+            changed = true
         }
         return changed
     }

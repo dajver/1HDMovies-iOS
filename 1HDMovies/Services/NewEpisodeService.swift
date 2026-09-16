@@ -75,8 +75,7 @@ final class NewEpisodeService {
                             for oldLink in snapshot.knownEpisodeLinks {
                                 WatchedEpisodeRepository.shared.markWatched(episodeLink: oldLink)
                             }
-                            WatchedRepository.shared.removeWatched(linkToDetails: link)
-                            Task { await FirebaseSyncService.shared.deleteWatchedStatus(linkToDetails: link) }
+                            WatchedRepository.shared.removeWatched(linkToDetails: link)   // also soft-deletes in the cloud
                             log.info("Un-watched \(show.name) due to new episodes")
                         }
                     }

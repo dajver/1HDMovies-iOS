@@ -112,8 +112,7 @@ class ContinueWatchingViewModel {
     func remove(_ item: ContinueWatchingItem) {
         switch item.kind {
         case let .show(episodes, targetIndex, _):
-            WatchedRepository.shared.markWatched(linkToDetails: item.id)
-            Task { await FirebaseSyncService.shared.uploadWatchedStatus(linkToDetails: item.id) }
+            WatchedRepository.shared.markWatched(linkToDetails: item.id)   // also pushes to the cloud
             PlaybackProgressRepository.shared.clear(link: episodes[targetIndex].link)
         case let .movie(url):
             PlaybackProgressRepository.shared.clear(link: url)

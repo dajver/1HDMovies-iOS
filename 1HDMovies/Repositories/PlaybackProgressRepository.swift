@@ -72,6 +72,9 @@ class PlaybackProgressRepository {
         } else {
             item = PlaybackProgress(contentLink: link, position: position, duration: duration)
             context.insert(item)
+            // A fresh start after an earlier clear (finished / removed) is newer
+            // than that deletion, so it must win in sync.
+            SyncTombstones.clear(.playbackProgress, link: link, in: context)
         }
         if let title { item.title = title }
         if let thumbnail { item.thumbnail = thumbnail }
@@ -81,17 +84,24 @@ class PlaybackProgressRepository {
         // Push to the cloud (throttled) so another device resumes from here.
         if now.timeIntervalSince(lastCloudUpload) >= cloudUploadInterval {
             lastCloudUpload = now
-            let updatedAt = item.updatedAt
-            let (t, th, ty) = (item.title, item.thumbnail, item.contentType)
-            Task { await FirebaseSyncService.shared.uploadPlaybackProgress(contentLink: link, position: position, duration: duration, updatedAt: updatedAt, title: t, thumbnail: th, contentType: ty) }
+            FirebaseSyncService.shared.uploadPlaybackProgress(
+                contentLink: link, position: position, duration: duration, updatedAt: item.updatedAt,
+                title: item.title, thumbnail: item.thumbnail, contentType: item.contentType)
         }
     }
 
+    /// Forgets the resume point (finished, or removed from Continue Watching).
+    /// Leaves a tombstone so a stale copy on another device can't bring it back.
     func clear(link: String) {
-        guard let context = modelContext, let item = fetch(link, in: context) else { return }
-        context.delete(item)
+        guard let context = modelContext else { return }
+        let item = fetch(link, in: context)
+        // Nothing local and already tombstoned (e.g. the player keeps saving
+        // through the credits) — the deletion is already on its way.
+        if item == nil, SyncTombstones.exists(.playbackProgress, link: link, in: context) { return }
+        if let item { context.delete(item) }
+        let deletedAt = SyncTombstones.record(.playbackProgress, link: link, in: context)
         try? context.save()
-        Task { await FirebaseSyncService.shared.deletePlaybackProgress(contentLink: link) }
+        FirebaseSyncService.shared.deletePlaybackProgress(contentLink: link, deletedAt: deletedAt)
     }
 
     private func fetch(_ link: String, in context: ModelContext) -> PlaybackProgress? {

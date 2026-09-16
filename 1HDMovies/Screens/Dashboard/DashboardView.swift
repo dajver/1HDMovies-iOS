@@ -135,6 +135,12 @@ struct DashboardView: View {
                 continueWatching.refresh()
                 rebuildNewReleases()
             }
+            .onReceive(NotificationCenter.default.publisher(for: .syncDidComplete)) { _ in
+                // A launch/foreground sync may finish after this screen appeared;
+                // re-read so removals or resume points from another device show up.
+                notificationService.refresh()
+                continueWatching.refresh()
+            }
             .onChange(of: viewModel.mostPopular.count) { _, _ in
                 rebuildNewReleases()
             }

@@ -26,20 +26,24 @@ class WatchedRepository {
     func toggleWatched(linkToDetails: String) {
         if isWatched(linkToDetails: linkToDetails) {
             removeWatched(linkToDetails: linkToDetails)
-            Task { await FirebaseSyncService.shared.deleteWatchedStatus(linkToDetails: linkToDetails) }
         } else {
             markWatched(linkToDetails: linkToDetails)
-            Task { await FirebaseSyncService.shared.uploadWatchedStatus(linkToDetails: linkToDetails) }
         }
     }
 
+    /// Marks the show/movie watched locally and pushes it to the cloud (no-op when signed out).
     func markWatched(linkToDetails: String) {
         guard let context = modelContext else { return }
         guard !isWatched(linkToDetails: linkToDetails) else { return }
-        context.insert(WatchedMovie(linkToDetails: linkToDetails))
+        let item = WatchedMovie(linkToDetails: linkToDetails)
+        context.insert(item)
+        SyncTombstones.clear(.watched, link: linkToDetails, in: context)
         try? context.save()
+        FirebaseSyncService.shared.uploadWatchedStatus(linkToDetails: linkToDetails, watchedAt: item.watchedAt)
     }
 
+    /// Un-marks locally, leaves a tombstone so the removal survives sync, and
+    /// soft-deletes the cloud copy.
     func removeWatched(linkToDetails: String) {
         guard let context = modelContext else { return }
         let descriptor = FetchDescriptor<WatchedMovie>(
@@ -47,7 +51,9 @@ class WatchedRepository {
         )
         if let items = try? context.fetch(descriptor) {
             for item in items { context.delete(item) }
-            try? context.save()
         }
+        let deletedAt = SyncTombstones.record(.watched, link: linkToDetails, in: context)
+        try? context.save()
+        FirebaseSyncService.shared.deleteWatchedStatus(linkToDetails: linkToDetails, deletedAt: deletedAt)
     }
 }
