@@ -137,7 +137,7 @@ class CustomPlayerViewController: UIViewController {
     private let topBar = UIView()
     private let episodeLabel = UILabel()
     private let playPauseButton = UIButton(type: .system)
-    private let seekBar = UISlider()
+    private let seekBar = SeekSlider()
     private let currentTimeLabel = UILabel()
     private let durationLabel = UILabel()
     private let closeButton = UIButton(type: .system)
@@ -1019,6 +1019,10 @@ extension CustomPlayerViewController: AVPictureInPictureControllerDelegate {
 
 extension CustomPlayerViewController: UIGestureRecognizerDelegate {
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        // While a picker (subtitles / speed / server) is open it owns every touch.
+        // On Mac Catalyst these recognizers otherwise win over the list's row
+        // selection and cancel the click.
+        if isPanelVisible { return false }
         guard let touchView = touch.view else { return true }
         if touchView is UIButton || touchView is UISlider { return false }
         // Check if touch hits any interactive control
@@ -1028,6 +1032,41 @@ extension CustomPlayerViewController: UIGestureRecognizerDelegate {
             return false
         }
         return true
+    }
+}
+
+// MARK: - Seek Slider
+
+/// A slider whose thumb jumps to wherever the track is clicked / tapped and then
+/// keeps following the drag. A stock `UISlider` only tracks touches that start
+/// on the thumb, so clicking elsewhere on the timeline did nothing.
+final class SeekSlider: UISlider {
+    override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+        updateValue(for: touch)
+        return true
+    }
+
+    override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+        updateValue(for: touch)
+        return true
+    }
+
+    /// Taller hit area than the thin track, so the timeline is easy to hit.
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        bounds.insetBy(dx: -8, dy: -12).contains(point)
+    }
+
+    private func updateValue(for touch: UITouch) {
+        let track = trackRect(forBounds: bounds)
+        let thumbWidth = thumbRect(forBounds: bounds, trackRect: track, value: value).width
+        // The thumb's centre travels between half a thumb in from each end.
+        let usable = track.width - thumbWidth
+        guard usable > 0, maximumValue > minimumValue else { return }
+        let x = touch.location(in: self).x - track.minX - thumbWidth / 2
+        var fraction = Float(min(max(x / usable, 0), 1))
+        if effectiveUserInterfaceLayoutDirection == .rightToLeft { fraction = 1 - fraction }
+        setValue(minimumValue + fraction * (maximumValue - minimumValue), animated: false)
+        sendActions(for: .valueChanged)
     }
 }
 
@@ -1046,6 +1085,7 @@ class PickerPanelView: UIView {
 
     private let items: [PickerItem]
     private weak var tableView: UITableView?
+    private weak var panelContainer: UIView?
 
     init(title: String, items: [PickerItem], onDismiss: @escaping () -> Void) {
         self.items = items
@@ -1055,6 +1095,7 @@ class PickerPanelView: UIView {
         // Dimmed background
         backgroundColor = UIColor.black.withAlphaComponent(0.6)
         let tapBg = UITapGestureRecognizer(target: self, action: #selector(dismiss))
+        tapBg.delegate = self
         addGestureRecognizer(tapBg)
 
         // Panel container
@@ -1063,17 +1104,13 @@ class PickerPanelView: UIView {
         panel.layer.cornerRadius = 12
         panel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(panel)
+        self.panelContainer = panel
         NSLayoutConstraint.activate([
             panel.centerXAnchor.constraint(equalTo: centerXAnchor),
             panel.centerYAnchor.constraint(equalTo: centerYAnchor),
             panel.widthAnchor.constraint(equalToConstant: 280),
             panel.heightAnchor.constraint(lessThanOrEqualTo: heightAnchor, constant: -40)
         ])
-
-        // Block tap from dismissing when tapping inside panel
-        let blockTap = UITapGestureRecognizer()
-        blockTap.cancelsTouchesInView = false
-        panel.addGestureRecognizer(blockTap)
 
         // Title
         let titleLabel = UILabel()
@@ -1120,6 +1157,16 @@ class PickerPanelView: UIView {
             self.removeFromSuperview()
             self.onDismiss()
         }
+    }
+}
+
+extension PickerPanelView: UIGestureRecognizerDelegate {
+    /// The dismiss tap only takes touches on the dimmed background. Relying on
+    /// recognizer ordering to protect the list worked on iOS but not on Mac
+    /// Catalyst, where the background tap swallowed row clicks.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard let panelContainer else { return true }
+        return !panelContainer.bounds.contains(touch.location(in: panelContainer))
     }
 }
 
