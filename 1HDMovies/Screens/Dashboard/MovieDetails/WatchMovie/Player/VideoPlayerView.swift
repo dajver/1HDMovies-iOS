@@ -236,6 +236,41 @@ class CustomPlayerViewController: UIViewController {
         saveProgressNow()
     }
 
+    // MARK: - Keyboard & pointer (Mac, iPad with a hardware keyboard / trackpad)
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        becomeFirstResponder()
+    }
+
+    /// Space = play/pause, ←/→ = ∓10s, Esc = close.
+    override var keyCommands: [UIKeyCommand]? {
+        let commands = [
+            UIKeyCommand(input: " ", modifierFlags: [], action: #selector(playPauseTapped)),
+            UIKeyCommand(input: UIKeyCommand.inputLeftArrow, modifierFlags: [], action: #selector(rewindTapped)),
+            UIKeyCommand(input: UIKeyCommand.inputRightArrow, modifierFlags: [], action: #selector(forwardTapped)),
+            UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(closeTapped))
+        ]
+        // Otherwise the focus system swallows the arrows / space.
+        commands.forEach { $0.wantsPriorityOverSystemBehavior = true }
+        return commands
+    }
+
+    /// Moving the pointer reveals the controls (they auto-hide again while playing),
+    /// so a mouse user never has to click just to see them.
+    @objc private func handleHover(_ gesture: UIHoverGestureRecognizer) {
+        guard gesture.state == .began || gesture.state == .changed else { return }
+        if !controlsVisible {
+            controlsVisible = true
+            UIView.animate(withDuration: 0.25) { self.controlsContainer.alpha = 1 }
+        }
+        if player.timeControlStatus == .playing {
+            scheduleHideControls()
+        }
+    }
+
     private func updateOptionsLayout() {
         guard let stack = optionsStack else { return }
         let isLandscape = view.bounds.width > view.bounds.height
@@ -550,6 +585,8 @@ class CustomPlayerViewController: UIViewController {
         tap.delegate = self
         tap.require(toFail: doubleTap)
         view.addGestureRecognizer(tap)
+
+        view.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:))))
     }
 
     @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
