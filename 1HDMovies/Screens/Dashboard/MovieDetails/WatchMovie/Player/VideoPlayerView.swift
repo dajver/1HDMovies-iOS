@@ -126,6 +126,12 @@ class CustomPlayerViewController: UIViewController {
     // Video layer
     private var playerLayer: AVPlayerLayer!
 
+    // Picture in Picture (floating always-on-top window, survives leaving the app)
+    private var pipController: AVPictureInPictureController?
+    private var pipPossibleObservation: NSKeyValueObservation?
+    private let pipButton = UIButton(type: .system)
+    private var isPiPActive: Bool { pipController?.isPictureInPictureActive ?? false }
+
     // Controls
     private let controlsContainer = UIView()
     private let topBar = UIView()
@@ -234,6 +240,9 @@ class CustomPlayerViewController: UIViewController {
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         saveProgressNow()
+        // Leaving the player (close / prev / next / server switch) must take the
+        // floating window with it, or it would keep showing the old stream.
+        if isPiPActive { pipController?.stopPictureInPicture() }
     }
 
     // MARK: - Keyboard & pointer (Mac, iPad with a hardware keyboard / trackpad)
@@ -289,6 +298,7 @@ class CustomPlayerViewController: UIViewController {
         if let observer = timeObserver { player.removeTimeObserver(observer) }
         statusObservation?.invalidate()
         timeControlObservation?.invalidate()
+        pipPossibleObservation?.invalidate()
     }
 
     // MARK: - Setup
@@ -297,6 +307,38 @@ class CustomPlayerViewController: UIViewController {
         playerLayer = AVPlayerLayer(player: player)
         playerLayer.videoGravity = .resizeAspect
         view.layer.addSublayer(playerLayer)
+        setupPictureInPicture()
+    }
+
+    private func setupPictureInPicture() {
+        guard AVPictureInPictureController.isPictureInPictureSupported(),
+              let controller = AVPictureInPictureController(playerLayer: playerLayer) else { return }
+        controller.delegate = self
+        // Going home / switching apps while playing drops straight into the
+        // floating window, no button press needed.
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
+        pipController = controller
+        pipPossibleObservation = controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] controller, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let enabled = controller.isPictureInPicturePossible || controller.isPictureInPictureActive
+                self.pipButton.isEnabled = enabled
+                self.pipButton.alpha = enabled ? 1.0 : 0.3
+            }
+        }
+    }
+
+    @objc private func pipTapped() {
+        guard let pipController else { return }
+        if pipController.isPictureInPictureActive {
+            pipController.stopPictureInPicture()
+        } else if pipController.isPictureInPicturePossible {
+            pipController.startPictureInPicture()
+        }
+    }
+
+    private func updatePiPButton() {
+        configureSymbolButton(pipButton, systemName: isPiPActive ? "pip.exit" : "pip.enter", size: 18)
     }
 
     private func setupSubtitleLabel() {
@@ -352,6 +394,19 @@ class CustomPlayerViewController: UIViewController {
             closeButton.widthAnchor.constraint(equalToConstant: 44),
             closeButton.heightAnchor.constraint(equalToConstant: 44)
         ])
+
+        // Picture-in-Picture toggle (top bar, trailing). Absent where PiP isn't supported.
+        if pipController != nil {
+            updatePiPButton()
+            pipButton.addTarget(self, action: #selector(pipTapped), for: .touchUpInside)
+            topBar.addSubview(pipButton)
+            NSLayoutConstraint.activate([
+                pipButton.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -8),
+                pipButton.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+                pipButton.widthAnchor.constraint(equalToConstant: 44),
+                pipButton.heightAnchor.constraint(equalToConstant: 44)
+            ])
+        }
 
         // Title label (top bar, center): the episode label for a show, or the movie
         // name for a standalone movie.
@@ -841,7 +896,12 @@ class CustomPlayerViewController: UIViewController {
     }
 
     private func updateSubtitle(at time: TimeInterval) {
-        guard subtitlesEnabled else { return }
+        // The floating window shows only the video layer; don't draw cues over the
+        // "playing in Picture in Picture" placeholder left behind in the app.
+        guard subtitlesEnabled, !isPiPActive else {
+            if isPiPActive { subtitleLabel.isHidden = true }
+            return
+        }
         if let cue = cues.first(where: { time >= $0.startTime && time <= $0.endTime }) {
             subtitleLabel.text = "  \(cue.text)  "
             subtitleLabel.isHidden = false
@@ -926,6 +986,32 @@ class CustomPlayerViewController: UIViewController {
         ])
         panel.alpha = 0
         UIView.animate(withDuration: 0.2) { panel.alpha = 1 }
+    }
+}
+
+// MARK: - Picture in Picture
+
+extension CustomPlayerViewController: AVPictureInPictureControllerDelegate {
+    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        subtitleLabel.isHidden = true
+        updatePiPButton()
+    }
+
+    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        updatePiPButton()
+    }
+
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+                                    failedToStartPictureInPictureWithError error: Error) {
+        log.error("PiP failed to start: \(error.localizedDescription)")
+        updatePiPButton()
+    }
+
+    /// The player stays presented underneath the floating window, so returning to
+    /// full screen needs no UI rebuild — just let the system animate back into it.
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+                                    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(true)
     }
 }
 
