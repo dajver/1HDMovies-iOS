@@ -131,6 +131,12 @@ class CustomPlayerViewController: UIViewController {
     private var pipPossibleObservation: NSKeyValueObservation?
     private let pipButton = UIButton(type: .system)
     private var isPiPActive: Bool { pipController?.isPictureInPictureActive ?? false }
+    /// The app was sent out of the way when PiP started, so it has to be brought back when PiP ends.
+    private var collapsedForPiP = false
+    /// PiP is ending through its "return to app" button (as opposed to its close button).
+    private var isRestoringFromPiP = false
+    /// The player itself is going away (close / prev / next / server switch).
+    private var isLeavingPlayer = false
 
     // Controls
     private let controlsContainer = UIView()
@@ -240,6 +246,7 @@ class CustomPlayerViewController: UIViewController {
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         saveProgressNow()
+        isLeavingPlayer = true
         // Leaving the player (close / prev / next / server switch) must take the
         // floating window with it, or it would keep showing the old stream.
         if isPiPActive { pipController?.stopPictureInPicture() }
@@ -251,6 +258,7 @@ class CustomPlayerViewController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        isLeavingPlayer = false
         becomeFirstResponder()
     }
 
@@ -995,10 +1003,26 @@ extension CustomPlayerViewController: AVPictureInPictureControllerDelegate {
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         subtitleLabel.isHidden = true
         updatePiPButton()
+        // The floating window replaces the app: get the app out of the way so the
+        // user doesn't have to minimise it / go home by hand.
+        isRestoringFromPiP = false
+        collapsedForPiP = AppCollapse.collapse()
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         updatePiPButton()
+        let closedFromPiPWindow = !isRestoringFromPiP && !isLeavingPlayer
+        isRestoringFromPiP = false
+        guard collapsedForPiP else { return }
+        collapsedForPiP = false
+        #if targetEnvironment(macCatalyst)
+        // Closing the floating window (its ✕) pauses playback and leaves the app
+        // minimised; bring it back and carry on playing in the main window.
+        if closedFromPiPWindow {
+            AppCollapse.reopen()
+            player.play()
+        }
+        #endif
     }
 
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
@@ -1011,7 +1035,69 @@ extension CustomPlayerViewController: AVPictureInPictureControllerDelegate {
     /// full screen needs no UI rebuild — just let the system animate back into it.
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
                                     restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        isRestoringFromPiP = true
+        // iOS foregrounds the app by itself here; on the Mac the window we
+        // minimised has to be brought back before the video animates into it.
+        if collapsedForPiP { AppCollapse.reopen() }
         completionHandler(true)
+    }
+}
+
+/// Sends the app out of the way while Picture in Picture is showing, and brings it back.
+private enum AppCollapse {
+    #if targetEnvironment(macCatalyst)
+    /// Windows we minimised ourselves (AppKit `NSWindow`s, reached dynamically —
+    /// Catalyst has no API for minimising).
+    private static var minimizedWindows: [NSObject] = []
+    private static var didHideApp = false
+
+    private static var nsApp: NSObject? {
+        guard let cls = NSClassFromString("NSApplication") as? NSObject.Type else { return nil }
+        return cls.perform(NSSelectorFromString("sharedApplication"))?.takeUnretainedValue() as? NSObject
+    }
+    #endif
+
+    /// Returns whether the app was actually collapsed.
+    @discardableResult
+    static func collapse() -> Bool {
+        #if targetEnvironment(macCatalyst)
+        guard let app = nsApp, let windows = app.value(forKey: "windows") as? [NSObject] else { return false }
+        let fullScreenMask: UInt = 1 << 14 // NSWindow.StyleMask.fullScreen
+        let appWindows = windows.filter {
+            NSStringFromClass(type(of: $0)).contains("UINSWindow") && ($0.value(forKey: "visible") as? Bool ?? false)
+        }
+        guard !appWindows.isEmpty else { return false }
+        let isFullScreen = appWindows.contains { (($0.value(forKey: "styleMask") as? UInt) ?? 0) & fullScreenMask != 0 }
+        if isFullScreen {
+            // A full-screen window can't be minimised; hide the whole app instead.
+            app.perform(NSSelectorFromString("hide:"), with: nil)
+            didHideApp = true
+        } else {
+            appWindows.forEach { $0.perform(NSSelectorFromString("miniaturize:"), with: nil) }
+            minimizedWindows = appWindows
+        }
+        return true
+        #else
+        // Only when the user started PiP from inside the app — if they already
+        // left (automatic PiP), there is nothing to collapse.
+        guard UIApplication.shared.applicationState == .active else { return false }
+        // There is no public API for going to the home screen.
+        UIApplication.shared.perform(NSSelectorFromString("suspend"))
+        return true
+        #endif
+    }
+
+    static func reopen() {
+        #if targetEnvironment(macCatalyst)
+        guard let app = nsApp else { return }
+        if didHideApp {
+            app.perform(NSSelectorFromString("unhide:"), with: nil)
+            didHideApp = false
+        }
+        minimizedWindows.forEach { $0.perform(NSSelectorFromString("deminiaturize:"), with: nil) }
+        minimizedWindows = []
+        app.perform(NSSelectorFromString("activate"))
+        #endif
     }
 }
 
