@@ -50,6 +50,12 @@ struct onehdApp: App {
                     LinkMigration.run(modelContext: context)
                 }
                 .task {
+                    // If an outage left the app on a fallback mirror, go back to
+                    // the main domain before syncing — sync re-keys local + cloud
+                    // records to whatever host is live at that moment.
+                    if await SiteDomain.returnToPreferredIfNeeded() {
+                        LinkMigration.run(modelContext: sharedModelContainer.mainContext)
+                    }
                     if AuthenticationService.shared.isSignedIn {
                         // syncAll migrates old-host links (local + cloud) itself
                         // before reconciling.

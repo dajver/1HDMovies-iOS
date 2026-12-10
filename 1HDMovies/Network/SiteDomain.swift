@@ -91,6 +91,31 @@ enum SiteDomain {
         await DomainResolver.shared.resolve()
     }
 
+    /// Hosts in the order they're preferred. The shipped list is the ranking; a
+    /// host learned from a redirect isn't in it and is the newest thing we know
+    /// about the site, so it outranks the list.
+    ///
+    /// The *current* host deliberately gets no bonus for being current. It used to
+    /// be ranked first, which made any fallback permanent: one blip on the main
+    /// domain moved the app to a mirror, and from then on the mirror "won" every
+    /// probe — while serving an older catalogue and different stream servers.
+    fileprivate static var preferenceOrder: [String] {
+        let current = host
+        return candidateHosts.contains(current) ? candidateHosts : [current] + candidateHosts
+    }
+
+    /// Moves back to a better-ranked host once one is serving again. A fallback
+    /// mirror answers 200 with parsable markup, so no request ever fails and the
+    /// failure-driven `rediscover()` alone would never leave it. Free when the
+    /// app is already on the preferred host; otherwise probes at most once per
+    /// `preferredRecheckInterval`. Returns whether the host changed.
+    @discardableResult
+    static func returnToPreferredIfNeeded() async -> Bool {
+        let before = host
+        await DomainResolver.shared.returnToPreferred()
+        return host != before
+    }
+
     fileprivate static func adopt(_ newHost: String) {
         let previous = host
         HostStore.shared.adopt(newHost)
@@ -110,8 +135,33 @@ private actor DomainResolver {
     private var inFlight: Task<Bool, Never>?
 
     func resolve() async -> Bool {
+        await run { await Self.probe(SiteDomain.preferenceOrder) }
+    }
+
+    private static let preferredRecheckInterval: TimeInterval = 6 * 60 * 60
+    private static let lastPreferredCheckKey = "site.lastPreferredCheck"
+
+    /// Probes only the hosts ranked above the current one; if none is serving,
+    /// nothing changes. Callers arriving mid-probe wait for it rather than being
+    /// throttled past it, so launch code can rely on the host being settled.
+    func returnToPreferred() async {
+        if let inFlight { _ = await inFlight.value; return }
+        let order = SiteDomain.preferenceOrder
+        guard let rank = order.firstIndex(of: SiteDomain.host), rank > 0 else { return }
+
+        let defaults = UserDefaults.standard
+        let last = defaults.double(forKey: Self.lastPreferredCheckKey)
+        let now = Date().timeIntervalSince1970
+        guard now - last >= Self.preferredRecheckInterval else { return }
+        defaults.set(now, forKey: Self.lastPreferredCheckKey)
+
+        let better = Array(order[..<rank])
+        _ = await run { await Self.probe(better) }
+    }
+
+    private func run(_ operation: @escaping @Sendable () async -> Bool) async -> Bool {
         if let inFlight { return await inFlight.value }
-        let task = Task<Bool, Never> { await Self.probeCandidates() }
+        let task = Task<Bool, Never> { await operation() }
         inFlight = task
         let found = await task.value
         inFlight = nil
@@ -126,14 +176,10 @@ private actor DomainResolver {
         return URLSession(configuration: config)
     }()
 
-    private static func probeCandidates() async -> Bool {
+    /// Probes `ordered` (most preferred first) and adopts the best one serving.
+    private static func probe(_ ordered: [String]) async -> Bool {
         // Every candidate is probed at once and the one highest in preference order
-        // wins. Probing the current host first instead would cost a full timeout
-        // before the fan-out even starts — and it's the host that just failed, so
-        // it's the least likely to answer.
-        var ordered = [SiteDomain.host]
-        ordered += SiteDomain.candidateHosts.filter { $0 != SiteDomain.host }
-
+        // wins, so a single slow or dead host never holds up the rest.
         let winner: String? = await withTaskGroup(of: (Int, String?).self) { group in
             for (index, candidate) in ordered.enumerated() {
                 group.addTask { (index, await probe(host: candidate)) }
@@ -156,7 +202,7 @@ private actor DomainResolver {
             SiteDomain.adopt(winner)
             return true
         }
-        log.error("no live site domain found across \(ordered.count) candidates")
+        log.notice("no live site domain among \(ordered.count) probed candidates")
         return false
     }
 

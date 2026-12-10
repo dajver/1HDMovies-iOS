@@ -16,6 +16,9 @@ struct SplashView: View {
                     .frame(width: 220)
             }
             .task {
+                // Settle the domain first so the dashboard isn't built from a
+                // fallback mirror's (older) catalogue. No-op on the main domain.
+                await SiteDomain.returnToPreferredIfNeeded()
                 await viewModel.fetchAll()
                 withAnimation { isActive = true }
             }
