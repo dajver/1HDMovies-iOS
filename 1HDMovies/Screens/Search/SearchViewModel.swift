@@ -9,6 +9,21 @@ class SearchViewModel {
     }
 
     private var searchTask: Task<Void, Never>?
+    let history = SearchHistoryRepository.shared
+
+    /// Remember the current query (called on Return / when a result is opened).
+    func saveCurrentQuery() {
+        history.add(searchText)
+    }
+
+    /// Re-run a saved search straight away (no typing debounce).
+    func runSaved(_ query: String) {
+        searchText = query          // didSet schedules the debounced search…
+        searchTask?.cancel()        // …which we replace with an immediate one
+        isLoading = true
+        history.add(query)          // bump to the top
+        searchTask = Task { await performSearch(query: query) }
+    }
 
     private func debounceSearch() {
         searchTask?.cancel()

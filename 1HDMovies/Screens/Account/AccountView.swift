@@ -13,11 +13,12 @@ struct AccountView: View {
         NavigationStack {
             List {
                 accountSection
+                playerSection
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(Color.black)
-            .navigationTitle("Account")
+            .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -34,6 +35,20 @@ struct AccountView: View {
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    // MARK: - Player Section
+
+    private var playerSection: some View {
+        Section("Player") {
+            NavigationLink {
+                SubtitleSettingsView()
+            } label: {
+                Label("Subtitles", systemImage: "captions.bubble")
+                    .foregroundStyle(.white)
+            }
+        }
+        .listRowBackground(Color.gray.opacity(0.15))
     }
 
     // MARK: - Account Section

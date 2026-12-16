@@ -184,6 +184,8 @@ class CustomPlayerViewController: UIViewController {
     private let subtitleLabel = UILabel()
     private var cues: [SubtitleCue] = []
     private var subtitlesEnabled = true
+    /// Look of the subtitles (Settings → Subtitles), read once when the player opens.
+    private let subtitleStyle = SubtitleStyle.current
     private var selectedTrack: SubtitleTrack?
     private var timeObserver: Any?
 
@@ -253,9 +255,14 @@ class CustomPlayerViewController: UIViewController {
         setupObservers()
 
         if !subtitles.isEmpty {
-            let english = subtitles.first { $0.label.lowercased().contains("english") }
-            if let track = english ?? subtitles.first {
-                selectTrack(track)
+            if subtitleStyle.enabledByDefault {
+                let english = subtitles.first { $0.label.lowercased().contains("english") }
+                if let track = english ?? subtitles.first {
+                    selectTrack(track)
+                }
+            } else {
+                subtitlesEnabled = false
+                updateSubtitlesButtonTitle()
             }
         }
 
@@ -389,13 +396,8 @@ class CustomPlayerViewController: UIViewController {
     private func setupSubtitleLabel() {
         subtitleLabel.textAlignment = .center
         subtitleLabel.numberOfLines = 0
-        subtitleLabel.textColor = .white
-        subtitleLabel.font = .systemFont(ofSize: 18, weight: .semibold)
-        subtitleLabel.layer.shadowColor = UIColor.black.cgColor
-        subtitleLabel.layer.shadowOffset = .zero
-        subtitleLabel.layer.shadowRadius = 4
-        subtitleLabel.layer.shadowOpacity = 1.0
-        subtitleLabel.backgroundColor = UIColor.black.withAlphaComponent(0.6)
+        // Font / colour / outline come from the attributed text (see updateSubtitle).
+        subtitleLabel.backgroundColor = subtitleStyle.uiBackgroundColor
         subtitleLabel.layer.cornerRadius = 4
         subtitleLabel.clipsToBounds = true
         subtitleLabel.isHidden = true
@@ -404,7 +406,8 @@ class CustomPlayerViewController: UIViewController {
         view.addSubview(subtitleLabel)
         NSLayoutConstraint.activate([
             subtitleLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            subtitleLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -90),
+            subtitleLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor,
+                                                  constant: -subtitleStyle.bottomOffset),
             subtitleLabel.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 60),
             subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -60)
         ])
@@ -984,7 +987,7 @@ class CustomPlayerViewController: UIViewController {
             return
         }
         if let cue = cues.first(where: { time >= $0.startTime && time <= $0.endTime }) {
-            subtitleLabel.text = "  \(cue.text)  "
+            subtitleLabel.attributedText = subtitleStyle.attributed("  \(cue.text)  ")
             subtitleLabel.isHidden = false
         } else {
             subtitleLabel.isHidden = true

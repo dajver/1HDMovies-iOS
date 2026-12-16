@@ -22,6 +22,8 @@ struct SearchView: View {
                     .foregroundColor(.white)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
+                    .submitLabel(.search)
+                    .onSubmit { viewModel.saveCurrentQuery() }
                 if !viewModel.searchText.isEmpty {
                     Button {
                         viewModel.searchText = ""
@@ -38,7 +40,9 @@ struct SearchView: View {
             .padding()
             .frame(maxWidth: horizontalSizeClass == .regular ? 600 : .infinity)
 
-            if viewModel.isLoading {
+            if viewModel.searchText.isEmpty {
+                recentSearches
+            } else if viewModel.isLoading {
                 Spacer()
                 ProgressView()
                 Spacer()
@@ -53,6 +57,8 @@ struct SearchView: View {
                         ForEach(viewModel.searchResults) { movie in
                             FocusableMovieCard(movie: movie, width: .infinity, height: cardHeight)
                                 .frame(maxWidth: .infinity)
+                                // Opening a result means the query was worth keeping.
+                                .simultaneousGesture(TapGesture().onEnded { viewModel.saveCurrentQuery() })
                         }
                     }
                     .padding()
@@ -63,7 +69,64 @@ struct SearchView: View {
         .navigationTitle("Search")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            isSearchFocused = true
+            // With saved searches to pick from, don't cover them with the keyboard.
+            isSearchFocused = viewModel.history.queries.isEmpty
+        }
+    }
+
+    // MARK: - Recent searches
+
+    @ViewBuilder
+    private var recentSearches: some View {
+        let queries = viewModel.history.queries
+        if queries.isEmpty {
+            Spacer()
+        } else {
+            List {
+                Section {
+                    ForEach(queries, id: \.self) { query in
+                        Button {
+                            isSearchFocused = false
+                            viewModel.runSaved(query)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .foregroundColor(.gray)
+                                Text(query)
+                                    .foregroundColor(.white)
+                                Spacer()
+                                Button {
+                                    viewModel.history.remove(query)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.caption)
+                                        .foregroundColor(.gray)
+                                        .padding(6)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .listRowBackground(Color.gray.opacity(0.15))
+                    }
+                    .onDelete { offsets in
+                        offsets.map { queries[$0] }.forEach(viewModel.history.remove)
+                    }
+                } header: {
+                    HStack {
+                        Text("Recent Searches")
+                        Spacer()
+                        Button("Clear") { viewModel.history.clear() }
+                            .font(.caption)
+                            .textCase(nil)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .frame(maxWidth: horizontalSizeClass == .regular ? 600 : .infinity)
         }
     }
 }
