@@ -19,17 +19,24 @@ struct WatchMovieView: View {
     @State private var activeMovieUrl: String = ""
     @State private var streamKey: UUID = UUID()
     @State private var resumeAt: Double = 0
+    /// Ukrainian dubs found for the current item (empty if none / not looked up yet).
+    @State private var dubs: [DubSource] = []
+    /// The dub being played; nil = original (English) audio from the 1hd.one servers.
+    @State private var selectedDub: DubSource?
+    /// The dub lookup finished (or gave up), so the player can be shown with the
+    /// Audio button already populated — the player VC is built once per stream.
+    @State private var dubsResolved = false
 
-    private var isPlayerShowing: Bool { detectedStreamUrl != nil }
+    private var isPlayerShowing: Bool { detectedStreamUrl != nil && dubsResolved }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            if let streamUrl = detectedStreamUrl {
+            if isPlayerShowing, let streamUrl = detectedStreamUrl {
                 VideoPlayerView(
                     url: streamUrl,
-                    referer: viewModel.embedUrl ?? activeMovieUrl,
+                    referer: selectedDub?.referer ?? viewModel.embedUrl ?? activeMovieUrl,
                     subtitles: detectedSubtitles,
                     episodes: episodes,
                     currentEpisodeIndex: activeEpisodeIndex,
@@ -38,12 +45,17 @@ struct WatchMovieView: View {
                     selectedServer: viewModel.selectedServer,
                     contentLink: activeMovieUrl,
                     resumeAt: resumeAt,
+                    audioOptions: dubs,
+                    selectedAudio: selectedDub,
                     onClose: { dismiss() },
                     onEpisodeChange: { index in
                         loadEpisode(at: index)
                     },
                     onServerChange: { server in
                         switchServer(server)
+                    },
+                    onAudioChange: { dub, position in
+                        switchAudio(dub, at: position)
                     },
                     onWatchedReached: { link in
                         WatchedEpisodeRepository.shared.markWatched(episodeLink: link)
@@ -72,6 +84,7 @@ struct WatchMovieView: View {
                             if detectedStreamUrl == nil {
                                 detectedSubtitles = subtitles
                                 detectedStreamUrl = streamUrl
+                                waitForDubs(of: activeMovieUrl)
                             }
                         }
                     )
@@ -101,7 +114,58 @@ struct WatchMovieView: View {
             resumeAt = PlaybackProgressRepository.shared.position(for: movieUrl) ?? 0
         }
         .task {
-            await viewModel.fetchEmbedUrl(watchUrl: movieUrl)
+            await load(movieUrl)
+        }
+    }
+
+    /// Fetches the 1hd.one servers, then looks the title up on UAFLIX. If the user's
+    /// preferred audio is a Ukrainian dub and one exists, it plays straight away
+    /// (no stream detection needed — UAFLIX hands out the .m3u8 directly).
+    private func load(_ url: String) async {
+        await viewModel.fetchEmbedUrl(watchUrl: url)
+        guard activeMovieUrl == url || activeMovieUrl.isEmpty else { return }
+        guard let info = viewModel.pageInfo else {
+            dubsResolved = true
+            return
+        }
+        let found = await UkrainianDubRepository.shared.dubs(for: info)
+        guard activeMovieUrl == url, !dubsResolved else {
+            // Too late for this player; keep them for the next one (server switch).
+            if activeMovieUrl == url { dubs = found }
+            return
+        }
+        dubs = found
+        if let preferred = AudioPreference.preferredDubName, !found.isEmpty {
+            let dub = found.first { $0.name == preferred } ?? found[0]
+            selectedDub = dub
+            detectedSubtitles = []
+            detectedStreamUrl = dub.streamUrl
+        }
+        dubsResolved = true
+    }
+
+    /// The original stream was detected; give the dub lookup a little longer so the
+    /// Audio button is there, but never hold playback hostage to a slow UAFLIX.
+    private func waitForDubs(of url: String) {
+        let wait: Double = AudioPreference.preferredDubName == nil ? 3 : 8
+        Task {
+            try? await Task.sleep(for: .seconds(wait))
+            if activeMovieUrl == url, !dubsResolved { dubsResolved = true }
+        }
+    }
+
+    private func switchAudio(_ dub: DubSource?, at position: Double) {
+        AudioPreference.preferredDubName = dub?.name
+        // Different releases line up to within a few seconds, so carry the position.
+        resumeAt = position
+        selectedDub = dub
+        if let dub {
+            // The original's subtitles are timed to another release — drop them.
+            detectedSubtitles = []
+            detectedStreamUrl = dub.streamUrl
+            streamKey = UUID()
+        } else {
+            resetStream()
         }
     }
 
@@ -118,16 +182,24 @@ struct WatchMovieView: View {
         detectedStreamUrl = nil
         detectedSubtitles = []
         streamKey = UUID()
+        dubs = []
+        selectedDub = nil
+        dubsResolved = false
         viewModel.embedUrl = nil
         viewModel.servers = []
         viewModel.selectedServer = nil
+        viewModel.pageInfo = nil
         viewModel.isLoading = true
+        let link = episodes[index].link
         Task {
-            await viewModel.fetchEmbedUrl(watchUrl: episodes[index].link)
+            await load(link)
         }
     }
 
     private func switchServer(_ server: ServerOption) {
+        // The servers all carry the original audio — picking one means English.
+        AudioPreference.preferredDubName = nil
+        selectedDub = nil
         viewModel.selectServer(server)
         resetStream()
     }

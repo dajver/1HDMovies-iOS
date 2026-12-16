@@ -21,10 +21,16 @@ struct VideoPlayerView: View {
     var contentLink: String = ""
     /// Seconds to resume playback from (0 starts at the beginning).
     var resumeAt: Double = 0
+    /// Ukrainian dubs of this item; the Audio button appears when non-empty.
+    var audioOptions: [DubSource] = []
+    /// The dub playing now; nil = original audio.
+    var selectedAudio: DubSource?
     let onClose: () -> Void
     /// Called with the absolute target episode index to load.
     var onEpisodeChange: ((Int) -> Void)?
     var onServerChange: ((ServerOption) -> Void)?
+    /// Called with the chosen audio (nil = original) and the position to continue from.
+    var onAudioChange: ((DubSource?, Double) -> Void)?
     /// Fires when the watched threshold is reached, with the played item's link.
     var onWatchedReached: ((String) -> Void)?
     /// Reports progress (link, position, duration) for resume-on-reopen.
@@ -72,9 +78,12 @@ struct VideoPlayerView: View {
             selectedServer: selectedServer,
             contentLink: contentLink,
             resumeAt: resumeAt,
+            audioOptions: audioOptions,
+            selectedAudio: selectedAudio,
             onClose: onClose,
             onEpisodeChange: onEpisodeChange,
             onServerChange: onServerChange,
+            onAudioChange: onAudioChange,
             onWatchedReached: onWatchedReached,
             onProgress: onProgress
         )
@@ -108,9 +117,12 @@ class CustomPlayerViewController: UIViewController {
     private let selectedServer: ServerOption?
     private let contentLink: String
     private let resumeAt: Double
+    private let audioOptions: [DubSource]
+    private let selectedAudio: DubSource?
     private let onClose: () -> Void
     private let onEpisodeChange: ((Int) -> Void)?
     private let onServerChange: ((ServerOption) -> Void)?
+    private let onAudioChange: ((DubSource?, Double) -> Void)?
     private let onWatchedReached: ((String) -> Void)?
     private let onProgress: ((String, Double, Double) -> Void)?
 
@@ -157,6 +169,14 @@ class CustomPlayerViewController: UIViewController {
     private let subtitlesButton = UIButton(type: .system)
     private let speedButton = UIButton(type: .system)
     private let serverButton = UIButton(type: .system)
+    private let audioButton = UIButton(type: .system)
+    private let row1Stack = UIStackView()
+    private let row2Stack = UIStackView()
+    /// Portrait-only: stretch the options into an even 2-column grid.
+    private var gridWidthConstraints: [NSLayoutConstraint] = []
+    /// Audio renditions inside the current stream itself (e.g. original + English dub
+    /// in one HLS playlist). Loaded once the item is ready; only used when > 1.
+    private var streamAudioGroup: AVMediaSelectionGroup?
     private var optionsStack: UIStackView?
     private var optionsRowHeightConstraint: NSLayoutConstraint?
 
@@ -183,8 +203,10 @@ class CustomPlayerViewController: UIViewController {
     init(player: AVPlayer, subtitles: [SubtitleTrack], episodes: [MovieEpisodesDataModel],
          currentEpisodeIndex: Int, title: String = "", servers: [ServerOption], selectedServer: ServerOption?,
          contentLink: String, resumeAt: Double,
+         audioOptions: [DubSource] = [], selectedAudio: DubSource? = nil,
          onClose: @escaping () -> Void, onEpisodeChange: ((Int) -> Void)?,
-         onServerChange: ((ServerOption) -> Void)?, onWatchedReached: ((String) -> Void)?,
+         onServerChange: ((ServerOption) -> Void)?, onAudioChange: ((DubSource?, Double) -> Void)? = nil,
+         onWatchedReached: ((String) -> Void)?,
          onProgress: ((String, Double, Double) -> Void)?) {
         self.player = player
         self.subtitles = subtitles
@@ -195,9 +217,12 @@ class CustomPlayerViewController: UIViewController {
         self.selectedServer = selectedServer
         self.contentLink = contentLink
         self.resumeAt = resumeAt
+        self.audioOptions = audioOptions
+        self.selectedAudio = selectedAudio
         self.onClose = onClose
         self.onEpisodeChange = onEpisodeChange
         self.onServerChange = onServerChange
+        self.onAudioChange = onAudioChange
         self.onWatchedReached = onWatchedReached
         self.onProgress = onProgress
         super.init(nibName: nil, bundle: nil)
@@ -291,14 +316,26 @@ class CustomPlayerViewController: UIViewController {
     private func updateOptionsLayout() {
         guard let stack = optionsStack else { return }
         let isLandscape = view.bounds.width > view.bounds.height
+        let rows = [row1Stack, row2Stack]
+        let buttons = [subtitlesButton, speedButton, audioButton, serverButton]
+        arrangeOptionButtons(buttons.filter { !$0.isHidden }, isLandscape: isLandscape)
         if isLandscape {
-            // Landscape: everything in one horizontal row
+            // Landscape: everything in one horizontal row, natural widths
+            NSLayoutConstraint.deactivate(gridWidthConstraints)
             stack.axis = .horizontal
+            stack.alignment = .center
             stack.spacing = 24
+            rows.forEach { $0.distribution = .fill }
+            buttons.forEach { $0.contentHorizontalAlignment = .center }
         } else {
-            // Portrait: [Subtitles | Speed] on top, Server below
+            // Portrait: a 2x2 grid — [Subtitles | Speed] over [Audio | Server] —
+            // with equal columns and leading-aligned buttons so icons line up.
             stack.axis = .vertical
+            stack.alignment = .fill
             stack.spacing = 4
+            rows.forEach { $0.distribution = .fillEqually }
+            buttons.forEach { $0.contentHorizontalAlignment = .leading }
+            NSLayoutConstraint.activate(gridWidthConstraints)
         }
     }
 
@@ -578,23 +615,27 @@ class CustomPlayerViewController: UIViewController {
         let serverName = selectedServer?.name ?? "Server"
         configureTextButton(serverButton, icon: "server.rack", title: serverName)
         serverButton.addTarget(self, action: #selector(serverTapped), for: .touchUpInside)
-        serverButton.isHidden = servers.count <= 1
+        // The servers only carry the original audio, so hide them while a dub plays
+        // (the Audio picker is the way back to English).
+        let showServers = servers.count > 1 && selectedAudio == nil
+        serverButton.isHidden = !showServers
         optionsRow.addSubview(serverButton)
 
-        // Row 1: Subtitles + Speed (always horizontal)
-        var row1Items: [UIView] = []
-        if !subtitles.isEmpty { row1Items.append(subtitlesButton) }
-        row1Items.append(speedButton)
+        // Audio button — only when a Ukrainian dub exists for this item.
+        audioButton.addTarget(self, action: #selector(audioTapped), for: .touchUpInside)
+        optionsRow.addSubview(audioButton)
 
-        let row1Stack = UIStackView(arrangedSubviews: row1Items)
-        row1Stack.axis = .horizontal
-        row1Stack.spacing = 24
-        row1Stack.alignment = .center
-        row1Stack.translatesAutoresizingMaskIntoConstraints = false
+        // Two rows; which buttons go where is decided in `updateOptionsLayout`
+        // from the ones actually visible (the Audio button can appear later).
+        for row in [row1Stack, row2Stack] {
+            row.axis = .horizontal
+            row.spacing = 24
+            row.alignment = .center
+        }
+        updateAudioButton()
 
-        // Outer stack: row1 on top, server below (vertical in portrait, horizontal in landscape)
-        var outerItems: [UIView] = [row1Stack]
-        if servers.count > 1 { outerItems.append(serverButton) }
+        // Outer stack: row1 on top, row2 below (vertical in portrait, horizontal in landscape)
+        let outerItems: [UIView] = [row1Stack, row2Stack]
 
         optionsStack = UIStackView(arrangedSubviews: outerItems)
         optionsStack!.alignment = .center
@@ -605,12 +646,42 @@ class CustomPlayerViewController: UIViewController {
             optionsStack!.centerXAnchor.constraint(equalTo: optionsRow.centerXAnchor),
             optionsStack!.topAnchor.constraint(equalTo: optionsRow.topAnchor),
             optionsStack!.bottomAnchor.constraint(lessThanOrEqualTo: optionsRow.bottomAnchor),
+            optionsStack!.widthAnchor.constraint(lessThanOrEqualTo: optionsRow.widthAnchor),
             subtitlesButton.heightAnchor.constraint(equalToConstant: 32),
             speedButton.heightAnchor.constraint(equalToConstant: 32),
-            serverButton.heightAnchor.constraint(equalToConstant: 32)
+            serverButton.heightAnchor.constraint(equalToConstant: 32),
+            audioButton.heightAnchor.constraint(equalToConstant: 32)
         ])
 
+        let fullWidth = optionsStack!.widthAnchor.constraint(equalTo: optionsRow.widthAnchor)
+        fullWidth.priority = .defaultHigh
+        gridWidthConstraints = [
+            optionsStack!.widthAnchor.constraint(lessThanOrEqualToConstant: scaled(380)),
+            fullWidth
+        ]
+
         updateOptionsLayout()
+    }
+
+    /// Visible buttons, in order, split into rows: everything on one line in landscape
+    /// or when there are at most two; otherwise rows of two.
+    private var optionsArrangement: (landscape: Bool, buttons: [UIView])?
+
+    private func arrangeOptionButtons(_ visible: [UIView], isLandscape: Bool) {
+        // Runs on every layout pass — only touch the stacks when something changed.
+        if let current = optionsArrangement, current.landscape == isLandscape,
+           current.buttons.elementsEqual(visible, by: ===) { return }
+        optionsArrangement = (isLandscape, visible)
+
+        for row in [row1Stack, row2Stack] {
+            row.arrangedSubviews.forEach { row.removeArrangedSubview($0) }
+        }
+        let oneLine = isLandscape || visible.count <= 2
+        let firstRow = oneLine ? visible : Array(visible.prefix(2))
+        let secondRow = oneLine ? [] : Array(visible.dropFirst(2))
+        firstRow.forEach { row1Stack.addArrangedSubview($0) }
+        secondRow.forEach { row2Stack.addArrangedSubview($0) }
+        row2Stack.isHidden = secondRow.isEmpty
     }
 
     private func configureSymbolButton(_ button: UIButton, systemName: String, size: CGFloat) {
@@ -626,6 +697,7 @@ class CustomPlayerViewController: UIViewController {
         config.title = title
         config.baseForegroundColor = .white
         config.imagePadding = 6
+        config.titleLineBreakMode = .byTruncatingTail
         config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)
         config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var out = incoming
@@ -728,6 +800,7 @@ class CustomPlayerViewController: UIViewController {
                     self.seekBar.maximumValue = Float(duration)
                     self.durationLabel.text = self.formatTime(duration)
                     self.resumePlaybackIfNeeded(duration: duration)
+                    self.loadStreamAudioTracks(of: item)
                 }
                 self.updateLoadingState()
             }
@@ -945,6 +1018,80 @@ class CustomPlayerViewController: UIViewController {
             })
         }
         showPickerPanel(title: "Server", items: items)
+    }
+
+    // MARK: - Audio
+
+    @objc private func audioTapped() {
+        var items: [PickerItem] = []
+        if selectedAudio == nil, let group = streamAudioGroup, let item = player.currentItem {
+            // Tracks inside the playing stream: switch in place, no reload.
+            let current = item.currentMediaSelection.selectedMediaOption(in: group)
+            for option in group.options {
+                items.append(PickerItem(title: option.displayName, isSelected: option == current) { [weak self] in
+                    self?.selectStreamTrack(option, in: group)
+                })
+            }
+        } else {
+            // The 1hd.one stream's own audio — usually English, but it's whatever
+            // language the film was made in (a Spanish film is Spanish here).
+            items.append(PickerItem(title: "Original", isSelected: selectedAudio == nil) { [weak self] in
+                self?.changeAudio(to: nil)
+            })
+        }
+        for dub in audioOptions {
+            items.append(PickerItem(title: dub.name, isSelected: dub.streamUrl == selectedAudio?.streamUrl) { [weak self] in
+                self?.changeAudio(to: dub)
+            })
+        }
+        showPickerPanel(title: "Audio", items: items)
+    }
+
+    private func changeAudio(to dub: DubSource?) {
+        guard dub?.streamUrl != selectedAudio?.streamUrl else { return }
+        let position = CMTimeGetSeconds(player.currentTime())
+        player.pause()
+        dismiss(animated: true) { [weak self] in
+            self?.onAudioChange?(dub, position.isFinite ? position : 0)
+        }
+    }
+
+    /// Reads the stream's audio renditions; applies the remembered track language.
+    private func loadStreamAudioTracks(of item: AVPlayerItem) {
+        guard streamAudioGroup == nil else { return }
+        Task { @MainActor [weak self] in
+            guard let group = try? await item.asset.loadMediaSelectionGroup(for: .audible),
+                  group.options.count > 1, let self else { return }
+            self.streamAudioGroup = group
+            log.info("Stream audio tracks: \(group.options.map { $0.displayName })")
+            if let lang = StreamAudioPreference.language,
+               let option = group.options.first(where: { $0.extendedLanguageTag == lang }) {
+                item.select(option, in: group)
+            }
+            self.updateAudioButton()
+        }
+    }
+
+    private func selectStreamTrack(_ option: AVMediaSelectionOption, in group: AVMediaSelectionGroup) {
+        player.currentItem?.select(option, in: group)
+        StreamAudioPreference.language = option.extendedLanguageTag
+        updateAudioButton()
+    }
+
+    private func updateAudioButton() {
+        let hasStreamTracks = streamAudioGroup != nil && selectedAudio == nil
+        audioButton.isHidden = audioOptions.isEmpty && !hasStreamTracks
+        updateOptionsLayout()
+        let title: String
+        if selectedAudio != nil {
+            title = "Українська"
+        } else if let group = streamAudioGroup, let item = player.currentItem,
+                  let current = item.currentMediaSelection.selectedMediaOption(in: group) {
+            title = current.displayName
+        } else {
+            title = "Original"
+        }
+        configureTextButton(audioButton, icon: "waveform", title: title)
     }
 
     private func setSpeed(_ speed: Float) {
@@ -1293,5 +1440,16 @@ class PickerCell: UITableViewCell {
         accessoryType = isSelected ? .checkmark : .none
         tintColor = .white
         textLabel?.textColor = isSelected ? .white : UIColor.white.withAlphaComponent(0.8)
+    }
+}
+
+/// Language tag of the in-stream audio track the user last picked (e.g. "en"), applied
+/// whenever a later stream carries a track in that language.
+enum StreamAudioPreference {
+    private static let key = "player.preferredStreamAudioLanguage"
+
+    static var language: String? {
+        get { UserDefaults.standard.string(forKey: key) }
+        set { UserDefaults.standard.set(newValue, forKey: key) }
     }
 }

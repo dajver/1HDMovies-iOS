@@ -13,10 +13,14 @@ class WatchMovieViewModel {
     var servers: [ServerOption] = []
     var selectedServer: ServerOption?
     var isLoading = true
+    /// Title / year / season-episode of the item, used to look up Ukrainian dubs.
+    var pageInfo: WatchPageInfo?
 
     func fetchEmbedUrl(watchUrl: String) async {
         do {
             let html = try await HttpClient.shared.get(watchUrl)
+            let info = WatchPageInfo.parse(html: html, url: watchUrl)
+            await MainActor.run { self.pageInfo = info }
             let pattern = "const pl_url = '([^']+)'"
             if let regex = try? NSRegularExpression(pattern: pattern),
                let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
@@ -28,7 +32,9 @@ class WatchMovieViewModel {
 
                 var options: [ServerOption] = []
                 for element in serverElements {
-                    let name = try element.text().trimmingCharacters(in: .whitespacesAndNewlines)
+                    var name = try element.text().trimmingCharacters(in: .whitespacesAndNewlines)
+                    // The active server's link carries a "Selected" badge in its text.
+                    if name.hasSuffix(" Selected") { name = String(name.dropLast(" Selected".count)) }
                     let url = try element.attr("data-id")
                     if !url.isEmpty {
                         options.append(ServerOption(name: name, embedUrl: url))
