@@ -31,7 +31,18 @@ struct MovieDetailsView: View {
         .navigationTitle(viewModel.movieDetails?.name ?? "")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if viewModel.movieDetails != nil {
+            if let movie = viewModel.movieDetails {
+                if let shareURL = DeepLink.shareURL(forDetails: movieUrl) {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        ShareLink(item: shareURL,
+                                  subject: Text(movie.name),
+                                  message: Text(shareMessage(for: movie)),
+                                  preview: SharePreview(movie.name)) {
+                            Image(systemName: "square.and.arrow.up")
+                                .foregroundColor(.white)
+                        }
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         viewModel.toggleWatched()
@@ -68,6 +79,13 @@ struct MovieDetailsView: View {
             isWatched = viewModel.isWatched()
             await viewModel.fetchYouMayAlsoLike(url: movieUrl)
         }
+    }
+
+    private func shareMessage(for movie: MoviesDetailsDataModel) -> String {
+        let year = movie.release.firstMatch(of: /\b(19|20)\d{2}\b/).map { String($0.output.0) } ?? ""
+        let kind = movie.type == .tvShow ? "TV show" : "movie"
+        return year.isEmpty ? "Check out this \(kind): \(movie.name)"
+                            : "Check out this \(kind): \(movie.name) (\(year))"
     }
 
     // MARK: - iPad / TV layout (side-by-side)

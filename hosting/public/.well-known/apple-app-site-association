@@ -1,0 +1,13 @@
+{
+  "applinks": {
+    "details": [
+      {
+        "appIDs": ["Z37TUFT63S.com.dajver.one.hd"],
+        "components": [
+          { "/": "/movie/*", "comment": "Movie details" },
+          { "/": "/series/*", "comment": "TV show details" }
+        ]
+      }
+    ]
+  }
+}

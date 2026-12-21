@@ -67,6 +67,18 @@ struct onehdApp: App {
                     }
                     await NewEpisodeService.shared.checkForNewEpisodes()
                 }
+                // Shared links: Universal Links on our share host arrive as a
+                // browsing activity, `onehd://` links as an open-URL.
+                .onOpenURL { url in
+                    if !DeepLinkRouter.shared.handle(url) {
+                        _ = GIDSignIn.sharedInstance.handle(url)
+                    }
+                }
+                .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
+                    if let url = activity.webpageURL {
+                        DeepLinkRouter.shared.handle(url)
+                    }
+                }
                 .onChange(of: scenePhase) { _, phase in
                     guard phase == .active else { return }
                     // Coming back from the background: pick up what another device

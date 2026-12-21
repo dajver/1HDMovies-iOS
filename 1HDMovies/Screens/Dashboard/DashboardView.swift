@@ -6,6 +6,7 @@ struct DashboardView: View {
     @State private var showAccount = false
     @State private var continueWatching = ContinueWatchingViewModel()
     var notificationService = NewEpisodeService.shared
+    private var deepLinks = DeepLinkRouter.shared
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     private var isRegular: Bool { horizontalSizeClass == .regular }
@@ -13,6 +14,13 @@ struct DashboardView: View {
     // Same content as the top slider, shown as poster cards that open details.
     // Stored (not computed) so the instances/identities stay stable across renders.
     @State private var newReleases: [MoviesDataModel] = []
+
+    /// A shared link opened the app: show that movie / show on top of whatever
+    /// is on screen (Back returns there).
+    private func openPendingDeepLink() {
+        guard let url = deepLinks.consume() else { return }
+        navigationPath.append(Route.movieDetails(url: url))
+    }
 
     private func rebuildNewReleases() {
         newReleases = viewModel.mostPopular.map {
@@ -130,7 +138,9 @@ struct DashboardView: View {
             .sheet(isPresented: $showAccount) {
                 AccountView()
             }
+            .onChange(of: deepLinks.pending) { _, _ in openPendingDeepLink() }
             .onAppear {
+                openPendingDeepLink()
                 notificationService.refresh()
                 continueWatching.refresh()
                 rebuildNewReleases()

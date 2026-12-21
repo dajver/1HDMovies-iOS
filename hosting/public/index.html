@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1HD Movies</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+         background: #000; color: #fff; font: 17px -apple-system, system-ui, sans-serif; text-align: center; }
+  main { padding: 24px; max-width: 360px; }
+  h1 { font-size: 22px; margin: 0 0 8px; }
+  p { color: #aaa; margin: 0 0 24px; }
+  a.btn { display: block; padding: 14px; margin: 10px 0; border-radius: 12px; text-decoration: none;
+          font-weight: 600; color: #fff; background: #333; }
+  a.btn.primary { background: #e50914; }
+</style>
+</head>
+<body>
+<main>
+  <h1>1HD Movies</h1>
+  <p id="msg">Opening…</p>
+  <a class="btn primary" id="app" href="#">Open in 1HD Movies</a>
+  <a class="btn" id="web" href="#">Watch on the website</a>
+</main>
+<script>
+  // Shared links mirror the site's paths: /movie/<slug>/ or /series/<slug>/.
+  // With the app installed iOS opens it directly (Universal Link) and this page
+  // never loads; otherwise forward to the same page on the website.
+  var SITE = "https://1hd.one";
+  var m = location.pathname.match(/^\/(movie|series)\/([A-Za-z0-9_-]+)\/?/);
+  var path = m ? "/" + m[1] + "/" + m[2] + "/" : "/";
+  var web = SITE + path;
+  document.getElementById("web").href = web;
+  document.getElementById("app").href = m ? "onehd://" + m[1] + "/" + m[2] + "/" : "onehd://";
+  var apple = /iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent);
+  if (!m || !apple) {
+    location.replace(web);
+  } else {
+    // Apple devices: offer the app (in case iOS showed this page instead of
+    // opening it), then fall through to the website.
+    document.getElementById("msg").textContent = "Opening the website in a moment…";
+    setTimeout(function () { location.replace(web); }, 4000);
+  }
+</script>
+</body>
+</html>
