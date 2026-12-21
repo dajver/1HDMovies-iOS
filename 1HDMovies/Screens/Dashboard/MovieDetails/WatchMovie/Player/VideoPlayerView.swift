@@ -148,6 +148,10 @@ class CustomPlayerViewController: UIViewController {
     private var collapsedForPiP = false
     /// PiP is ending through its "return to app" button (as opposed to its close button).
     private var isRestoringFromPiP = false
+    /// When PiP started — app-return events right after it are our own collapse settling, not the user.
+    private var pipStartedAt: Date?
+    /// Mac: observers for the app's window coming back (Dock click, ⌘-Tab, unhide).
+    private var appReturnObservers: [NSObjectProtocol] = []
     /// The player itself is going away (close / prev / next / server switch).
     private var isLeavingPlayer = false
     /// Set when prev/next is triggered while in PiP (Mac media keys), so the next
@@ -260,6 +264,7 @@ class CustomPlayerViewController: UIViewController {
         setupControls()
         setupGestures()
         setupObservers()
+        setupAppReturnObservers()
 
         if !subtitles.isEmpty {
             if subtitleStyle.enabledByDefault {
@@ -301,6 +306,33 @@ class CustomPlayerViewController: UIViewController {
         isLeavingPlayer = false
         becomeFirstResponder()
         setupMediaKeys()
+    }
+
+    // MARK: - Returning to the app while in PiP (Mac only)
+
+    /// Bringing the app back (Dock icon, ⌘-Tab, unhide) while the video is in the
+    /// floating window moves the video back into the app's window. AppKit posts
+    /// these to the shared notification center, so they're observed by name.
+    private func setupAppReturnObservers() {
+        #if targetEnvironment(macCatalyst)
+        let names = [
+            "NSWindowDidDeminiaturizeNotification",
+            "NSApplicationDidUnhideNotification",
+            "NSApplicationDidBecomeActiveNotification"
+        ].map { Notification.Name($0) }
+        appReturnObservers = names.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.restoreFromPiPOnAppReturn()
+            }
+        }
+        #endif
+    }
+
+    private func restoreFromPiPOnAppReturn() {
+        guard isPiPActive, !isRestoringFromPiP, !isLeavingPlayer,
+              let started = pipStartedAt, Date().timeIntervalSince(started) > 1.5 else { return }
+        // Goes through the restore delegate callback, so playback carries on in the window.
+        pipController?.stopPictureInPicture()
     }
 
     // MARK: - Media keys (Mac only)
@@ -423,6 +455,7 @@ class CustomPlayerViewController: UIViewController {
         statusObservation?.invalidate()
         timeControlObservation?.invalidate()
         pipPossibleObservation?.invalidate()
+        appReturnObservers.forEach { NotificationCenter.default.removeObserver($0) }
     }
 
     // MARK: - Setup
@@ -1236,6 +1269,7 @@ extension CustomPlayerViewController: AVPictureInPictureControllerDelegate {
         // The floating window replaces the app: get the app out of the way so the
         // user doesn't have to minimise it / go home by hand.
         isRestoringFromPiP = false
+        pipStartedAt = Date()
         collapsedForPiP = AppCollapse.collapse()
     }
 
