@@ -1,6 +1,7 @@
 import SwiftUI
 import AVKit
 import AVFoundation
+import MediaPlayer
 import os
 
 private let log = Logger(subsystem: "com.dajver.one.hd", category: "Player")
@@ -149,6 +150,12 @@ class CustomPlayerViewController: UIViewController {
     private var isRestoringFromPiP = false
     /// The player itself is going away (close / prev / next / server switch).
     private var isLeavingPlayer = false
+    /// Set when prev/next is triggered while in PiP (Mac media keys), so the next
+    /// episode's player reopens straight into the floating window. Expires so a
+    /// failed stream load can't make some later player start in PiP unexpectedly.
+    private static var continueInPiPUntil: Date?
+    /// Mac media keys (F7/F8/F9 or a keyboard's ⏮ ⏯ ⏭) registered with the remote command center.
+    private var remoteCommandTargets: [(MPRemoteCommand, Any)] = []
 
     // Controls
     private let controlsContainer = UIView()
@@ -282,6 +289,7 @@ class CustomPlayerViewController: UIViewController {
         // Leaving the player (close / prev / next / server switch) must take the
         // floating window with it, or it would keep showing the old stream.
         if isPiPActive { pipController?.stopPictureInPicture() }
+        teardownMediaKeys()
     }
 
     // MARK: - Keyboard & pointer (Mac, iPad with a hardware keyboard / trackpad)
@@ -292,6 +300,70 @@ class CustomPlayerViewController: UIViewController {
         super.viewDidAppear(animated)
         isLeavingPlayer = false
         becomeFirstResponder()
+        setupMediaKeys()
+    }
+
+    // MARK: - Media keys (Mac only)
+
+    /// ⏯ toggles playback even when the app isn't focused (the system routes media
+    /// keys to the Now Playing app). ⏮ / ⏭ jump to the previous / next episode of a
+    /// show and do nothing for a movie or at either end of the episode list.
+    private func setupMediaKeys() {
+        #if targetEnvironment(macCatalyst)
+        guard remoteCommandTargets.isEmpty else { return }
+        let center = MPRemoteCommandCenter.shared()
+        func add(_ command: MPRemoteCommand, enabled: Bool = true,
+                 _ action: @escaping (CustomPlayerViewController) -> Void) {
+            command.isEnabled = enabled
+            let token = command.addTarget { [weak self] _ in
+                guard let self else { return .commandFailed }
+                action(self)
+                return .success
+            }
+            remoteCommandTargets.append((command, token))
+        }
+        add(center.togglePlayPauseCommand) { $0.playPauseTapped() }
+        add(center.playCommand) { vc in
+            if vc.player.timeControlStatus != .playing { vc.playPauseTapped() }
+        }
+        add(center.pauseCommand) { $0.player.pause() }
+        let hasEpisodes = episodes.count > 1
+        add(center.previousTrackCommand, enabled: hasEpisodes && currentEpisodeIndex > 0) { $0.prevEpisodeTapped() }
+        add(center.nextTrackCommand, enabled: hasEpisodes && currentEpisodeIndex < episodes.count - 1) { $0.nextEpisodeTapped() }
+        updateNowPlaying()
+        #endif
+    }
+
+    private func teardownMediaKeys() {
+        #if targetEnvironment(macCatalyst)
+        remoteCommandTargets.forEach { command, token in command.removeTarget(token) }
+        remoteCommandTargets = []
+        let center = MPRemoteCommandCenter.shared()
+        center.previousTrackCommand.isEnabled = false
+        center.nextTrackCommand.isEnabled = false
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        MPNowPlayingInfoCenter.default().playbackState = .stopped
+        #endif
+    }
+
+    /// macOS only sends media keys to an app that publishes Now Playing info.
+    private func updateNowPlaying() {
+        #if targetEnvironment(macCatalyst)
+        guard !remoteCommandTargets.isEmpty else { return }
+        let isPlaying = player.timeControlStatus == .playing
+        var info: [String: Any] = [
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: player.currentTime().seconds.isFinite ? player.currentTime().seconds : 0,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(currentSpeed) : 0.0,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.video.rawValue
+        ]
+        let title = titleText.isEmpty ? episodeLabel.text ?? "" : titleText
+        if !title.isEmpty { info[MPMediaItemPropertyTitle] = title }
+        if let duration = player.currentItem?.duration.seconds, duration.isFinite, duration > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = duration
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
+        #endif
     }
 
     /// Space = play/pause, ←/→ = ∓10s, Esc = close.
@@ -376,6 +448,11 @@ class CustomPlayerViewController: UIViewController {
                 let enabled = controller.isPictureInPicturePossible || controller.isPictureInPictureActive
                 self.pipButton.isEnabled = enabled
                 self.pipButton.alpha = enabled ? 1.0 : 0.3
+                if controller.isPictureInPicturePossible, !controller.isPictureInPictureActive,
+                   let until = Self.continueInPiPUntil {
+                    Self.continueInPiPUntil = nil
+                    if until > Date() { controller.startPictureInPicture() }
+                }
             }
         }
     }
@@ -792,6 +869,7 @@ class CustomPlayerViewController: UIViewController {
                 let cfg = UIImage.SymbolConfiguration(pointSize: self.scaled(38), weight: .medium)
                 self.playPauseButton.setImage(UIImage(systemName: name, withConfiguration: cfg), for: .normal)
                 self.updateLoadingState()
+                self.updateNowPlaying()
             }
         }
 
@@ -862,12 +940,14 @@ class CustomPlayerViewController: UIViewController {
 
     @objc private func prevEpisodeTapped() {
         guard currentEpisodeIndex > 0 else { return }
+        if isPiPActive { Self.continueInPiPUntil = Date().addingTimeInterval(60) }
         player.pause()
         dismiss(animated: true) { self.onEpisodeChange?(self.currentEpisodeIndex - 1) }
     }
 
     @objc private func nextEpisodeTapped() {
         guard currentEpisodeIndex < episodes.count - 1 else { return }
+        if isPiPActive { Self.continueInPiPUntil = Date().addingTimeInterval(60) }
         player.pause()
         dismiss(animated: true) { self.onEpisodeChange?(self.currentEpisodeIndex + 1) }
     }
@@ -1171,6 +1251,11 @@ extension CustomPlayerViewController: AVPictureInPictureControllerDelegate {
         if closedFromPiPWindow {
             AppCollapse.reopen()
             player.play()
+        } else if isLeavingPlayer, Self.continueInPiPUntil != nil {
+            // Prev/next from PiP: the new episode's player can only enter PiP from
+            // a visible window, so bring the app back; it collapses again once the
+            // new player starts PiP.
+            AppCollapse.reopen()
         }
         #endif
     }
