@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · 1HD Movies</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+         background: #000; color: #fff; font: 17px -apple-system, system-ui, sans-serif; text-align: center; }
+  main { padding: 24px; max-width: 360px; }
+  h1 { font-size: 22px; margin: 0 0 8px; }
+  p { color: #aaa; margin: 0 0 24px; }
+  button { display: block; width: 100%; padding: 14px; border: 0; border-radius: 12px; font: inherit;
+           font-weight: 600; color: #000; background: #fff; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+</style>
+</head>
+<body>
+<main>
+  <h1>1HD Movies</h1>
+  <p id="msg">Sign in to sync your favorites, watched episodes and resume points.</p>
+  <button id="go" disabled>Continue with Google</button>
+</main>
+<script type="module">
+  // Sign-in for the Windows app (no native Google SDK there). The app opens
+  // this page with ?port=<loopback port>&state=<nonce>; after Google sign-in
+  // the Google tokens go to http://127.0.0.1:<port> (this machine only) in the
+  // URL fragment, and the app signs in to Firebase with them.
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+  import { initializeAuth, inMemoryPersistence, browserPopupRedirectResolver, GoogleAuthProvider, signInWithPopup }
+    from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+
+  const msg = document.getElementById("msg");
+  const go = document.getElementById("go");
+  const params = new URLSearchParams(location.search);
+  const port = params.get("port") || "";
+  const state = params.get("state") || "";
+  const valid = /^\d{4,5}$/.test(port) && +port >= 1024 && +port <= 65535 && /^[A-Za-z0-9_-]{16,128}$/.test(state);
+
+  if (!valid) {
+    msg.textContent = "Open this page from the 1HD Movies app (Settings → Sign in with Google).";
+  } else {
+    // Hosting serves the project's web config here, so no keys live in the repo.
+    const config = await (await fetch("/__/firebase/init.json")).json();
+    const auth = initializeAuth(initializeApp(config),
+      { persistence: inMemoryPersistence, popupRedirectResolver: browserPopupRedirectResolver });
+    go.disabled = false;
+    go.onclick = async () => {
+      go.disabled = true;
+      msg.textContent = "Signing in…";
+      try {
+        const provider = new GoogleAuthProvider();
+        provider.setCustomParameters({ prompt: "select_account" });
+        const credential = GoogleAuthProvider.credentialFromResult(await signInWithPopup(auth, provider));
+        await auth.signOut(); // the session belongs to the app, not this page
+        const hash = new URLSearchParams({ state, id_token: credential.idToken, access_token: credential.accessToken || "" });
+        location.replace("http://127.0.0.1:" + port + "/callback#" + hash);
+      } catch (e) {
+        const closed = e && (e.code === "auth/popup-closed-by-user" || e.code === "auth/cancelled-popup-request");
+        msg.textContent = closed ? "Sign-in was cancelled. Try again:" : "Sign-in failed: " + (e && (e.code || e.message));
+        go.disabled = false;
+      }
+    };
+  }
+</script>
+</body>
+</html>

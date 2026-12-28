@@ -18,29 +18,21 @@
 <body>
 <main>
   <h1>1HD Movies</h1>
-  <p id="msg">Opening…</p>
+  <p id="msg">Open this title in the app or on the website.</p>
   <a class="btn primary" id="app" href="#">Open in 1HD Movies</a>
   <a class="btn" id="web" href="#">Watch on the website</a>
 </main>
 <script>
   // Shared links mirror the site's paths: /movie/<slug>/ or /series/<slug>/.
   // With the app installed iOS opens it directly (Universal Link) and this page
-  // never loads; otherwise forward to the same page on the website.
+  // never loads; otherwise it offers the app or the same page on the website.
+  // No automatic redirect: the website opens only when the user taps the button.
   var SITE = "https://1hd.one";
   var m = location.pathname.match(/^\/(movie|series)\/([A-Za-z0-9_-]+)\/?/);
   var path = m ? "/" + m[1] + "/" + m[2] + "/" : "/";
   var web = SITE + path;
   document.getElementById("web").href = web;
   document.getElementById("app").href = m ? "onehd://" + m[1] + "/" + m[2] + "/" : "onehd://";
-  var apple = /iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent);
-  if (!m || !apple) {
-    location.replace(web);
-  } else {
-    // Apple devices: offer the app (in case iOS showed this page instead of
-    // opening it), then fall through to the website.
-    document.getElementById("msg").textContent = "Opening the website in a moment…";
-    setTimeout(function () { location.replace(web); }, 4000);
-  }
 </script>
 </body>
 </html>
